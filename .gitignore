@@ -27,6 +27,7 @@
 !mvnw.cmd
 !.mvn/**
 !.github/**
+!.githooks/**
 
 # ---------- 4. 保留源码目录 ----------
 !rawwise-core/**
@@ -35,6 +36,10 @@
 
 # ---------- 5. 显式排除目录（覆盖上面的 README 放行规则） ----------
 /benchmark/
+/.trae/
+
+# 仅本地保留的可达性分析工具（独立构建，暂不纳入仓库）
+/.github/reachability/
 
 # 生产部署与生命周期脚本（README 快速开始依赖）；本地测试、benchmark、集群节点配置不公开
 !bin/common.sh
@@ -94,6 +99,7 @@ out/
 *.ear
 *.nar
 *.log
+.jqwik-database
 hs_err_pid*
 replay_pid*
 .gradle/

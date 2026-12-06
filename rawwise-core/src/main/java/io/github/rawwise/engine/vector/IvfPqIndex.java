@@ -95,15 +95,17 @@ public non-sealed class IvfPqIndex implements ShardInternalIndex {
     public synchronized void insert(String entryKey, float[] vector) {
         if (codebooks == null) return;
         byte[] pqCode = encode(vector);
-        IvfPqEntry entry =
-                new IvfPqEntry(
-                        entryKey,
-                        pqCode,
-                        keyToLocation.getOrDefault(entryKey, VectorLocation.WARM),
-                        keyToStorageRef.getOrDefault(entryKey, ""));
-        addEntry(entry);
-        keyToLocation.putIfAbsent(entryKey, VectorLocation.WARM);
-        keyToStorageRef.putIfAbsent(entryKey, "");
+        if (keyToLocation.containsKey(entryKey)) {
+            for (List<IvfPqEntry> list : invertedLists) {
+                int previousSize = list.size();
+                list.removeIf(entry -> entryKey.equals(entry.entryKey()));
+                vectorCount -= previousSize - list.size();
+            }
+        }
+        tombstones.remove(entryKey);
+        addEntry(new IvfPqEntry(entryKey, pqCode, VectorLocation.WARM, ""));
+        keyToLocation.put(entryKey, VectorLocation.WARM);
+        keyToStorageRef.put(entryKey, "");
     }
 
     @Override

@@ -13,6 +13,7 @@ import java.util.PriorityQueue;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
@@ -73,7 +74,12 @@ public class LanceVectorColdStore implements VectorColdStore {
 
     @Override
     public void write(String namespace, String blockId, List<ColdVectorEntry> entries) {
-        if (entries == null || entries.isEmpty()) return;
+        tryWrite(namespace, blockId, entries);
+    }
+
+    @Override
+    public boolean tryWrite(String namespace, String blockId, List<ColdVectorEntry> entries) {
+        if (entries == null || entries.isEmpty()) return true;
 
         NamespaceState nsState =
                 namespaces.computeIfAbsent(
@@ -84,7 +90,7 @@ public class LanceVectorColdStore implements VectorColdStore {
                     namespace,
                     maxEntriesPerNamespace,
                     entries.size());
-            return;
+            return false;
         }
 
         Path dataDir = basePath.resolve("ns-" + namespace).resolve("data");
@@ -106,12 +112,28 @@ public class LanceVectorColdStore implements VectorColdStore {
                 entries.size(),
                 namespace,
                 fragmentId);
+        return true;
     }
 
     @Override
     public List<VectorSearchResult> search(String namespace, float[] queryEmbedding, int topK) {
+        return search(namespace, queryEmbedding, topK, key -> true, false);
+    }
+
+    @Override
+    public List<VectorSearchResult> search(
+            String namespace, float[] queryEmbedding, int topK, Predicate<String> eligible) {
+        return search(namespace, queryEmbedding, topK, eligible, true);
+    }
+
+    private List<VectorSearchResult> search(
+            String namespace,
+            float[] queryEmbedding,
+            int topK,
+            Predicate<String> eligible,
+            boolean fillFilteredResults) {
         NamespaceState nsState = namespaces.get(namespace);
-        if (nsState == null) return List.of();
+        if (nsState == null || topK <= 0) return List.of();
 
         if (approximateEnabled) {
             ColdIvfIndex ivf = nsState.getOrCreateIvfIndex(dimension, ivfNprobe);
@@ -132,8 +154,9 @@ public class LanceVectorColdStore implements VectorColdStore {
             }
             if (ivf.isBuilt()) {
                 try {
-                    List<VectorSearchResult> approx = ivf.search(queryEmbedding, topK, nsState);
-                    if (approx != null) {
+                    List<VectorSearchResult> approx =
+                            ivf.search(queryEmbedding, topK, nsState, eligible);
+                    if (approx != null && (!fillFilteredResults || approx.size() == topK)) {
                         return approx;
                     }
                 } catch (Exception e) {
@@ -145,18 +168,18 @@ public class LanceVectorColdStore implements VectorColdStore {
             }
         }
 
-        return bruteForceSearch(nsState, queryEmbedding, topK);
+        return bruteForceSearch(nsState, queryEmbedding, topK, eligible);
     }
 
     private List<VectorSearchResult> bruteForceSearch(
-            NamespaceState nsState, float[] queryEmbedding, int topK) {
+            NamespaceState nsState, float[] queryEmbedding, int topK, Predicate<String> eligible) {
         Set<String> tombstoneSet = nsState.getTombstones();
         PriorityQueue<VectorSearchResult> heap =
                 new PriorityQueue<>(Comparator.comparingDouble(VectorSearchResult::score));
 
         for (var entry : nsState.getKeyIndex().entrySet()) {
             String key = entry.getKey();
-            if (tombstoneSet.contains(key)) continue;
+            if (tombstoneSet.contains(key) || !eligible.test(key)) continue;
 
             FragmentLocation loc = entry.getValue();
             LanceFragment fragment = nsState.getFragments().get(loc.fragmentId());
@@ -517,7 +540,8 @@ public class LanceVectorColdStore implements VectorColdStore {
             snapshot = new IvfSnapshot(centroids, clusters, n);
         }
 
-        List<VectorSearchResult> search(float[] query, int topK, NamespaceState ns) {
+        List<VectorSearchResult> search(
+                float[] query, int topK, NamespaceState ns, Predicate<String> eligible) {
             IvfSnapshot snap = snapshot;
             if (snap == null) return null;
             float[][] centroids = snap.centroids();
@@ -534,7 +558,7 @@ public class LanceVectorColdStore implements VectorColdStore {
             for (int ci : probeIdx) {
                 List<String> cluster = clusters.get(ci);
                 for (String key : cluster) {
-                    if (tombstones.contains(key)) continue;
+                    if (tombstones.contains(key) || !eligible.test(key)) continue;
                     FragmentLocation loc = ns.getKeyIndex().get(key);
                     if (loc == null) continue;
                     LanceFragment fragment = ns.getFragments().get(loc.fragmentId());

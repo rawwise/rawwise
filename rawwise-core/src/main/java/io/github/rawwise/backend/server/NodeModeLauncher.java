@@ -59,6 +59,9 @@ public final class NodeModeLauncher {
     private final CountDownLatch shutdownLatch = new CountDownLatch(1);
 
     private DynamicMmapStore store;
+    private TxnOrchestrator txnOrchestrator;
+    private final java.util.concurrent.atomic.AtomicBoolean closed =
+            new java.util.concurrent.atomic.AtomicBoolean();
     private Server grpcServer;
     private ManagedChannel serverChannel;
     private HeartbeatService heartbeatService;
@@ -107,24 +110,28 @@ public final class NodeModeLauncher {
                 serverHost,
                 serverPort);
 
-        // 2. initialize DynamicMmapStore + Axiom engine
-        initStoreAndAxiom();
+        try {
+            // 2. initialize DynamicMmapStore + Axiom engine
+            initStoreAndAxiom();
 
-        // 3. startup gRPC service
-        startGrpcServer();
+            // 3. startup gRPC service
+            startGrpcServer();
 
-        // 4. Register with BE Server
-        registerToServer(serverHost, serverPort, slotIndex);
+            // 4. Register with BE Server
+            registerToServer(serverHost, serverPort, slotIndex);
 
-        // 5. Register JVM shutdown hook
-        Runtime.getRuntime().addShutdownHook(new Thread(this::shutdown, "node-shutdown"));
+            // 5. Register JVM shutdown hook
+            Runtime.getRuntime().addShutdownHook(new Thread(this::shutdown, "node-shutdown"));
 
-        log.info(
-                "BE Node started: executorId={} grpcPort={} shardId={}",
-                executorId,
-                grpcPort,
-                shardId);
-        shutdownLatch.await();
+            log.info(
+                    "BE Node started: executorId={} grpcPort={} shardId={}",
+                    executorId,
+                    grpcPort,
+                    shardId);
+            shutdownLatch.await();
+        } finally {
+            shutdown();
+        }
     }
 
     private void initStoreAndAxiom() {
@@ -190,17 +197,13 @@ public final class NodeModeLauncher {
     private void startGrpcServer() throws Exception {
         ExecutorPointQueryServiceImpl executorService = new ExecutorPointQueryServiceImpl(config);
 
-        TxnCoordinatorGrpcService txnService = null;
-        try {
-            TxnOrchestrator orchestrator = createTxnOrchestrator(store, config);
-            txnService = new TxnCoordinatorGrpcService(orchestrator);
-            log.info("TxnCoordinatorGrpcService wired on BE Node {} (PLAN_A mode)", executorId);
-        } catch (Exception e) {
-            log.warn(
-                    "Failed to initialize TxnCoordinatorGrpcService on BE Node {}: {}",
-                    executorId,
-                    e.getMessage());
-        }
+        txnOrchestrator = createTxnOrchestrator(store, config);
+        TxnCoordinatorGrpcService txnService =
+                new TxnCoordinatorGrpcService(
+                        txnOrchestrator,
+                        java.util.Set.of(
+                                "_default", "default._default", "rawwise.default._default"));
+        log.info("TxnCoordinatorGrpcService wired on BE Node {} (PLAN_A mode)", executorId);
 
         NettyServerBuilder serverBuilder =
                 NettyServerBuilder.forPort(grpcPort)
@@ -212,9 +215,7 @@ public final class NodeModeLauncher {
                         .permitKeepAliveWithoutCalls(true)
                         .directExecutor()
                         .addService(executorService);
-        if (txnService != null) {
-            serverBuilder.addService(txnService);
-        }
+        serverBuilder.addService(txnService);
         this.grpcHealthService = new io.grpc.protobuf.services.HealthStatusManager();
         grpcHealthService.setStatus(
                 "", io.grpc.health.v1.HealthCheckResponse.ServingStatus.SERVING);
@@ -372,6 +373,9 @@ public final class NodeModeLauncher {
     }
 
     private void shutdown() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
         log.info("Shutting down BE Node {}", executorId);
         try {
             if (grpcHealthService != null) {
@@ -390,10 +394,24 @@ public final class NodeModeLauncher {
         }
         try {
             if (grpcServer != null) {
-                grpcServer.shutdown().awaitTermination(5, TimeUnit.SECONDS);
+                grpcServer.shutdown();
+                if (!grpcServer.awaitTermination(5, TimeUnit.SECONDS)) {
+                    grpcServer.shutdownNow();
+                    if (!grpcServer.awaitTermination(5, TimeUnit.SECONDS)) {
+                        log.error(
+                                "gRPC termination unconfirmed; preserving active storage resources");
+                        shutdownLatch.countDown();
+                        return;
+                    }
+                }
             }
         } catch (Exception e) {
-            log.warn("Failed to shutdown gRPC server cleanly: {}", e.getMessage());
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            log.error("gRPC termination unconfirmed; preserving active storage resources", e);
+            shutdownLatch.countDown();
+            return;
         }
         try {
             if (serverChannel != null) {
@@ -403,7 +421,22 @@ public final class NodeModeLauncher {
             log.warn("Failed to shutdown server channel cleanly: {}", e.getMessage());
         }
         try {
-            io.github.rawwise.engine.storage.DynamicMmapStoreFactory.closeAll();
+            if (txnOrchestrator instanceof TxnOrchestratorImpl impl) {
+                impl.stopCleanup();
+            }
+            if (store != null) {
+                store.setTxnStoreBridge(null);
+            }
+        } catch (Exception e) {
+            log.error(
+                    "Transaction cleanup termination unconfirmed; preserving storage resources", e);
+            shutdownLatch.countDown();
+            return;
+        }
+        try {
+            if (store != null) {
+                store.close();
+            }
         } catch (Exception e) {
             log.warn("Failed to close DynamicMmapStore instances cleanly: {}", e.getMessage());
         }

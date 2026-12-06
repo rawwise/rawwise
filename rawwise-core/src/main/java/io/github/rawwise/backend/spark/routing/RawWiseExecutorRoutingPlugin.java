@@ -63,6 +63,8 @@ public final class RawWiseExecutorRoutingPlugin implements ExecutorPlugin {
     private transient RpcEnv rpcEnv;
     private transient DynamicConfigRegistry configRegistry;
     private transient Server grpcServer;
+    private transient TxnOrchestrator txnOrchestrator;
+    private transient TxnCoordinatorGrpcService publishedTxnService;
     private transient InProcessCoordEngine coordEngine;
     private int grpcPort;
 
@@ -76,8 +78,14 @@ public final class RawWiseExecutorRoutingPlugin implements ExecutorPlugin {
                 pluginContext.conf().getInt("spark.rawwise.routing.register.maxRetries", 3);
         long backoffMs =
                 pluginContext.conf().getLong("spark.rawwise.routing.register.backoffMs", 200L);
+        String txnEngine = pluginContext.conf().get("spark.rawwise.txn.engine", "legacy");
+        boolean planA =
+                "plan-a".equalsIgnoreCase(txnEngine) || "PLAN_A".equalsIgnoreCase(txnEngine);
         boolean failOpen =
-                pluginContext.conf().getBoolean("spark.rawwise.routing.register.failOpen", false);
+                !planA
+                        && pluginContext
+                                .conf()
+                                .getBoolean("spark.rawwise.routing.register.failOpen", false);
 
         try {
             askWithRetry(
@@ -112,6 +120,12 @@ public final class RawWiseExecutorRoutingPlugin implements ExecutorPlugin {
             registrationSucceeded = true;
         } catch (Exception e) {
             registrationSucceeded = false;
+            try {
+                shutdown();
+            } catch (RuntimeException cleanupFailure) {
+                e.addSuppressed(cleanupFailure);
+                throw new IllegalStateException("Executor initialization cleanup failed", e);
+            }
             if (!failOpen) {
                 throw new IllegalStateException(
                         "Failed to register executor routing state for " + executorId, e);
@@ -153,19 +167,27 @@ public final class RawWiseExecutorRoutingPlugin implements ExecutorPlugin {
                 "plan-a".equalsIgnoreCase(txnEngineStr) || "PLAN_A".equalsIgnoreCase(txnEngineStr);
         TxnEngineConfig.Engine engineType =
                 isPlanA ? TxnEngineConfig.Engine.PLAN_A : TxnEngineConfig.Engine.LEGACY;
-        if (engineType == TxnEngineConfig.Engine.PLAN_A && store != null) {
+        if (engineType == TxnEngineConfig.Engine.PLAN_A) {
+            if (store == null) {
+                throw new IllegalStateException("PLAN_A requires an initialized executor store");
+            }
             try {
                 TxnOrchestrator orchestrator =
                         createTxnOrchestrator(store, rawwiseConfig, warehousePath);
-                txnCoordinatorService = new TxnCoordinatorGrpcService(orchestrator);
+                this.txnOrchestrator = orchestrator;
+                txnCoordinatorService =
+                        new TxnCoordinatorGrpcService(
+                                orchestrator,
+                                java.util.Set.of(
+                                        "_default",
+                                        "default._default",
+                                        "rawwise.default._default"));
                 log.info(
                         "TxnOrchestrator wired into TxnCoordinatorGrpcService on executor {}",
                         executorId);
             } catch (Exception e) {
-                log.warn(
-                        "Failed to initialize TxnCoordinatorGrpcService on executor {}: {}",
-                        executorId,
-                        e.getMessage());
+                throw new IllegalStateException(
+                        "Failed to initialize transaction service on executor " + executorId, e);
             }
         }
 
@@ -186,6 +208,11 @@ public final class RawWiseExecutorRoutingPlugin implements ExecutorPlugin {
                     executorId);
         }
         grpcServer = serverBuilder.build().start();
+        if (txnCoordinatorService != null) {
+            publishedTxnService = txnCoordinatorService;
+            io.github.rawwise.backend.shared.BackendSharedRegistry.setTxnCoordinatorService(
+                    txnCoordinatorService);
+        }
         log.info("Executor gRPC server started on port {}", grpcPort);
     }
 
@@ -482,11 +509,32 @@ public final class RawWiseExecutorRoutingPlugin implements ExecutorPlugin {
     @Override
     public void shutdown() {
         if (grpcServer != null) {
+            grpcServer.shutdown();
             try {
-                grpcServer.shutdown();
-            } catch (Exception e) {
-                log.warn("Failed to shutdown gRPC server", e);
+                if (!grpcServer.awaitTermination(10, TimeUnit.SECONDS)) {
+                    grpcServer.shutdownNow();
+                    if (!grpcServer.awaitTermination(10, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Executor RPC termination unconfirmed");
+                    }
+                }
+            } catch (InterruptedException e) {
+                grpcServer.shutdownNow();
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted draining executor RPC", e);
             }
+        }
+        RuntimeException cleanupFailure = null;
+        if (txnOrchestrator instanceof TxnOrchestratorImpl impl) {
+            try {
+                impl.stopCleanup();
+            } catch (RuntimeException failure) {
+                cleanupFailure = failure;
+            }
+        }
+        if (publishedTxnService != null) {
+            io.github.rawwise.backend.shared.BackendSharedRegistry.clearTxnCoordinatorService(
+                    publishedTxnService);
+            publishedTxnService = null;
         }
         if (configRegistry != null) {
             try {
@@ -496,7 +544,9 @@ public final class RawWiseExecutorRoutingPlugin implements ExecutorPlugin {
             }
             configRegistry = null;
         }
-        io.github.rawwise.engine.storage.DynamicMmapStoreFactory.closeAll();
+        if (cleanupFailure != null) {
+            throw cleanupFailure;
+        }
         if (coordEngine != null) {
             try {
                 coordEngine.close();

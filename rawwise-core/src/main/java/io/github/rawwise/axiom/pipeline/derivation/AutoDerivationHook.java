@@ -1305,16 +1305,6 @@ public class AutoDerivationHook implements PostWriteHook {
         return params;
     }
 
-    private String applySemanticPattern(String pattern, Map<String, Object> fields) {
-        String result = pattern;
-        for (Map.Entry<String, Object> entry : fields.entrySet()) {
-            String placeholder = "${" + entry.getKey() + "}";
-            String value = entry.getValue() != null ? String.valueOf(entry.getValue()) : "";
-            result = result.replace(placeholder, value);
-        }
-        return result;
-    }
-
     private String extractDerivableText(SemanticRecord record) {
         if (!(record instanceof Record r)) {
             return null;

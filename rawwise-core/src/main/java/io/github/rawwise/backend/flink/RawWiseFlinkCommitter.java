@@ -62,10 +62,9 @@ import org.apache.flink.api.connector.sink2.Committer;
  *   <li>checkpointN and checkpointN+1 producedifferentidempotentkey, no mutual conflict
  * </ul>
  *
- * <h3>5. try-finally prepare</h3>
+ * <h3>5. uncertain outcomes</h3>
  *
- * <p>prepare phase(create + save CommitLedger)wrapped in try-finally in, auto on failure abort(if
- * state allows).
+ * <p>Failed responses preserve the durable ledger for recovery; they are not abort decisions.
  *
  * <h2>backward compatibility</h2>
  *
@@ -118,8 +117,8 @@ public class RawWiseFlinkCommitter implements Committer<RawWiseCommittable> {
     /**
      * Best-effort rollback of pending data.
      *
-     * <p>When CommitLedger integration is enabled, also updates the CommitLedger state to ABORTED,
-     * ensuring that crash recovery can identify aborted batches.
+     * <p>Ledger-backed batches are retained for recovery: without a fenced abort decision, a sink
+     * commit with a lost acknowledgement must not be rolled back.
      *
      * <p>Note: This method is not directly called by Flink 2PC lifecycle (Flink silently discards
      * committables on checkpoint failure). Production cleanup relies on {@link
@@ -130,6 +129,14 @@ public class RawWiseFlinkCommitter implements Committer<RawWiseCommittable> {
         for (CommitRequest<RawWiseCommittable> request : requests) {
             RawWiseCommittable c = request.getCommittable();
             if (c.isEmpty()) continue;
+            if (isLedgerEnabled()) {
+                // No fenced abort protocol exists: a sink commit may have lost its acknowledgement.
+                log.warn(
+                        "Retaining ledger-backed batch for recovery: tableId={} txnId={}",
+                        c.tableId(),
+                        c.txnId());
+                continue;
+            }
             try {
                 sink.rollback(c.tableId(), c.pendingIds(), c.txnId());
             } catch (SinkFatalException e) {
@@ -137,10 +144,6 @@ public class RawWiseFlinkCommitter implements Committer<RawWiseCommittable> {
                         "Rollback fatal error for tableId={}, txnId={}", c.tableId(), c.txnId(), e);
             } catch (Exception e) {
                 log.error("Rollback failed for tableId={}, txnId={}", c.tableId(), c.txnId(), e);
-            }
-
-            if (isLedgerEnabled()) {
-                abortLedger(c);
             }
         }
     }
@@ -179,7 +182,7 @@ public class RawWiseFlinkCommitter implements Committer<RawWiseCommittable> {
      *   <li>generate deterministic idempotency key
      *   <li>local dedup check(committedCheckpointIds)
      *   <li>load CommitLedger → state decision
-     *   <li>if not exists: prepare phase(create OPEN + save, try-finally)
+     *   <li>if not exists: prepare phase(create OPEN + save)
      *   <li>commit phase: state transition + sink.commit()
      * </ol>
      */
@@ -202,10 +205,10 @@ public class RawWiseFlinkCommitter implements Committer<RawWiseCommittable> {
             existingLedger = commitLedgerStore.load(idempotencyKey);
         } catch (IOException e) {
             log.warn(
-                    "Failed to load CommitLedger for idempotencyKey={}, falling back to direct commit: {}",
+                    "Failed to load CommitLedger for idempotencyKey={}, retaining checkpoint for retry: {}",
                     idempotencyKey,
                     e.getMessage());
-            commitDirect(request, c);
+            request.retryLater();
             return;
         }
 
@@ -241,19 +244,17 @@ public class RawWiseFlinkCommitter implements Committer<RawWiseCommittable> {
         }
 
         CommitLedger ledger = null;
-        boolean committed = false;
         try {
             ledger = prepareCommitLedger(idempotencyKey, batchId, c, existingLedger.orElse(null));
             if (ledger == null) {
                 log.warn(
-                        "Failed to prepare CommitLedger, falling back to direct commit: idempotencyKey={}",
+                        "Failed to prepare CommitLedger, retaining checkpoint for retry: idempotencyKey={}",
                         idempotencyKey);
-                commitDirect(request, c);
+                request.retryLater();
                 return;
             }
 
             ledger = executeCommitPhases(ledger, c);
-            committed = true;
             committedCheckpointIds.add(checkpointId);
             log.info(
                     "Commit succeeded: idempotencyKey={} checkpointId={} finalState={}",
@@ -270,22 +271,25 @@ public class RawWiseFlinkCommitter implements Committer<RawWiseCommittable> {
         } catch (SinkFatalException e) {
             log.error("Fatal commit error for idempotencyKey={}", idempotencyKey, e);
             request.signalFailedWithKnownReason(e);
+        } catch (IOException e) {
+            log.warn(
+                    "Ledger acknowledgement failed for {}; retrying durable decision",
+                    idempotencyKey,
+                    e);
+            request.retryLater();
         } catch (Exception e) {
             log.error("Unexpected commit error for idempotencyKey={}", idempotencyKey, e);
             request.signalFailedWithKnownReason(
                     new SinkFatalException("Unexpected commit error: " + e.getMessage(), e));
-        } finally {
-            if (!committed && ledger != null) {
-                abortLedgerIfAbortable(idempotencyKey, ledger.state());
-            }
         }
+        // A sink error may follow durable publication. Keep evidence for idempotent retry;
+        // an unsuccessful response is not a durable abort decision.
     }
 
     /**
      * Prepare phase: create or reuse CommitLedger (OPEN state).
      *
-     * <p>try-finally guarantee: if save fails or subsequent steps throw, the created ledger will be
-     * aborted.
+     * <p>If saving or a subsequent step fails, retain any durable ledger for recovery.
      *
      * @param idempotencyKey idempotency key
      * @param batchId batch ID
@@ -414,51 +418,6 @@ public class RawWiseFlinkCommitter implements Committer<RawWiseCommittable> {
             parquetSink.commitByScanning(c.tableId(), c.pendingIds(), c.txnId(), c.checkpointTs());
         } else {
             sink.commit(c.tableId(), c.pendingIds(), c.txnId(), c.checkpointTs());
-        }
-    }
-
-    /** Abort CommitLedger (if state allows abort). */
-    private void abortLedger(RawWiseCommittable c) {
-        if (!isLedgerEnabled()) return;
-        String idempotencyKey = writerIdentity.idempotencyKey(c.checkpointId());
-        try {
-            Optional<CommitLedger> optLedger = commitLedgerStore.load(idempotencyKey);
-            if (optLedger.isEmpty()) return;
-            abortLedgerIfAbortable(idempotencyKey, optLedger.get().state());
-        } catch (IOException e) {
-            log.warn("Failed to abort CommitLedger: idempotencyKey={}", idempotencyKey, e);
-        }
-    }
-
-    /**
-     * If state allows abort, update CommitLedger state to ABORTED.
-     *
-     * <p>Cannot abort past the point of no return (after GLOBAL_MARKER_COMMITTED), as data may
-     * already be visible to the read path.
-     */
-    private void abortLedgerIfAbortable(String idempotencyKey, BatchState state) {
-        if (state == null) return;
-        if (!state.isAbortable()) {
-            log.warn(
-                    "Cannot abort CommitLedger (past point of no return): idempotencyKey={} state={}",
-                    idempotencyKey,
-                    state);
-            return;
-        }
-        try {
-            commitLedgerStore.updateState(idempotencyKey, BatchState.ABORTED);
-            log.info(
-                    "CommitLedger aborted: idempotencyKey={} previousState={}",
-                    idempotencyKey,
-                    state);
-        } catch (IOException e) {
-            log.warn(
-                    "Failed to mark CommitLedger as ABORTED: idempotencyKey={}", idempotencyKey, e);
-        } catch (IllegalStateException e) {
-            log.warn(
-                    "Cannot transition CommitLedger to ABORTED (illegal transition): idempotencyKey={} state={}",
-                    idempotencyKey,
-                    state);
         }
     }
 }

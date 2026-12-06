@@ -8,13 +8,14 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
@@ -47,7 +48,20 @@ public class FlatVectorColdStore implements VectorColdStore {
 
     @Override
     public void write(String namespace, String blockId, List<ColdVectorEntry> entries) {
-        if (entries == null || entries.isEmpty()) return;
+        writeBlock(namespace, blockId, entries, false);
+    }
+
+    @Override
+    public boolean tryWrite(String namespace, String blockId, List<ColdVectorEntry> entries) {
+        return writeBlock(namespace, blockId, entries, true);
+    }
+
+    private boolean writeBlock(
+            String namespace,
+            String blockId,
+            List<ColdVectorEntry> entries,
+            boolean rejectTombstones) {
+        if (entries == null || entries.isEmpty()) return true;
 
         NamespaceColdData nsData =
                 coldData.computeIfAbsent(namespace, k -> new NamespaceColdData());
@@ -57,7 +71,13 @@ public class FlatVectorColdStore implements VectorColdStore {
                     namespace,
                     maxEntriesPerNamespace,
                     entries.size());
-            return;
+            return false;
+        }
+
+        if (rejectTombstones
+                && entries.stream()
+                        .anyMatch(entry -> nsData.tombstones.contains(entry.entryKey()))) {
+            return false;
         }
 
         Path nsDir = basePath.resolve("ns-" + namespace);
@@ -93,27 +113,41 @@ public class FlatVectorColdStore implements VectorColdStore {
         }
 
         nsData.addBlock(blockId, filePath);
-        loadBlockData(nsData, blockId, filePath);
+        if (!loadBlockData(nsData, blockId, filePath)) return false;
 
         log.info(
                 "Wrote {} cold vector entries for namespace={}, blockId={}",
                 entries.size(),
                 namespace,
                 blockId);
+        return true;
     }
 
     @Override
     public List<VectorSearchResult> search(String namespace, float[] queryEmbedding, int topK) {
-        NamespaceColdData nsData = coldData.get(namespace);
-        if (nsData == null || nsData.entries.isEmpty()) return List.of();
+        return search(namespace, queryEmbedding, topK, key -> true);
+    }
 
-        List<VectorSearchResult> results = new ArrayList<>(nsData.entries.size());
+    @Override
+    public List<VectorSearchResult> search(
+            String namespace, float[] queryEmbedding, int topK, Predicate<String> eligible) {
+        NamespaceColdData nsData = coldData.get(namespace);
+        if (nsData == null || topK <= 0) return List.of();
+
+        Comparator<VectorSearchResult> byScore =
+                Comparator.comparingDouble(VectorSearchResult::score);
+        PriorityQueue<VectorSearchResult> heap = new PriorityQueue<>(byScore);
         for (ColdVectorEntry entry : nsData.entries.values()) {
+            if (!eligible.test(entry.entryKey())) continue;
+
             float score = cosineSimilarity(queryEmbedding, entry.embedding());
-            results.add(new VectorSearchResult(entry.entryKey(), entry.l0Abstract(), score));
+            if (heap.size() == topK) {
+                if (Float.compare(score, heap.peek().score()) <= 0) continue;
+                heap.poll();
+            }
+            heap.offer(new VectorSearchResult(entry.entryKey(), entry.l0Abstract(), score));
         }
-        results.sort(Comparator.comparingDouble(VectorSearchResult::score).reversed());
-        return results.stream().limit(topK).toList();
+        return heap.stream().sorted(byScore.reversed()).toList();
     }
 
     @Override
@@ -181,7 +215,7 @@ public class FlatVectorColdStore implements VectorColdStore {
         }
     }
 
-    private void loadBlockData(NamespaceColdData nsData, String blockId, Path filePath) {
+    private boolean loadBlockData(NamespaceColdData nsData, String blockId, Path filePath) {
         try (DataInputStream dis =
                 new DataInputStream(
                         new BufferedInputStream(Files.newInputStream(filePath), 64 * 1024))) {
@@ -207,8 +241,10 @@ public class FlatVectorColdStore implements VectorColdStore {
                 }
             }
             log.debug("Loaded {} cold vector entries from block={}", count, blockId);
+            return true;
         } catch (IOException e) {
             log.warn("Failed to load cold vector block {}: {}", blockId, e.getMessage());
+            return false;
         }
     }
 

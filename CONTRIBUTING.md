@@ -85,6 +85,63 @@ Notes:
 - Never commit credentials, private endpoints, or customer data. Use
   `.env.example` as the template for local configuration.
 
+## Git Workflow
+
+`main` is protected: **never commit or push directly to it**. All changes go
+through a branch and a pull request.
+
+1. Sync and branch:
+
+```bash
+git switch main
+git pull --ff-only
+git switch -c feat/short-description
+```
+
+Branch prefixes: `feat/`, `fix/`, `docs/`, `chore/`, `refactor/`, `test/`,
+`perf/`, `ci/`.
+
+2. Commit using Conventional Commits:
+
+```
+<type>(<scope>): <summary>
+
+<optional body: why, not what>
+```
+
+- `type`: `feat` | `fix` | `docs` | `chore` | `refactor` | `test` | `perf` | `build` | `ci`
+- `scope`: module or area, e.g. `axiom`, `frontend`, `metastore`, `benchmark`
+- Summary: imperative, no trailing period, 72 characters or fewer
+- Keep one logical change per commit; do not amend or rebase commits that are
+  already pushed
+
+3. Verify locally before pushing:
+
+```bash
+mvn -B -o spotless:check
+mvn -B -DskipTests package
+```
+
+4. Push the branch and open a pull request:
+
+```bash
+git push -u origin HEAD
+```
+
+5. Wait for CI to pass, then **squash merge** and delete the branch. Update
+   your local `main` with `git switch main && git pull --ff-only`.
+
+### Local guard (recommended)
+
+This repository ships a `pre-push` hook that blocks direct pushes to `main`.
+Enable it once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+Do not use `--no-verify` except for an intentional, documented exception.
+
 ## Pull Request Checklist
 
 - [ ] CLA signed in a PR comment

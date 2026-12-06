@@ -26,11 +26,97 @@ jobs:
           java-version: "21"
           cache: maven
 
+      - name: Mark P0 report start
+        id: p0_reports
+        run: python3 -c 'import time; print(f"started_ns={time.time_ns()}")' >> "$GITHUB_OUTPUT"
+
+      - name: P0 safety regression
+        run: >-
+          mvn -B -ntp -pl rawwise-core -Dspotless.skip=true
+          -Djqwik.database=/tmp/rawwise-p0-jqwik-database
+          -Dsurefire.failIfNoSpecifiedTests=true
+          -Dtest=NodeModeLifecycleP0Test,DurableStageP0Test,WalGuardP0Test,WalAcknowledgementP0Test,TxnWalSelectionP0Test,RecoveryEvidenceP0Test,TxnOrchestratorFactoryTest,TxnPipelineCoverageTest,TxnWALReaderRecoveryTest,TransactionCrashRecoveryTest,CatalogLevelTxnOrchestratorTest,DistributedTxnHaE2ETest,FastPathWalRecoveryTest,DynamicMmapStoreWalPolicyTest,CrossShardTwoPhaseCommitE2ETest,ServerTxnCoordinatorE2ETest,VectorColdStoreE2ETest,VectorWriteDecoupleE2ETest
+          test
+
+      - name: Verify P0 safety reports
+        if: ${{ always() && steps.p0_reports.outcome == 'success' }}
+        env:
+          P0_REPORT_START_NS: ${{ steps.p0_reports.outputs.started_ns }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          expected = {
+              "NodeModeLifecycleP0Test",
+              "DurableStageP0Test",
+              "WalGuardP0Test",
+              "WalAcknowledgementP0Test",
+              "TxnWalSelectionP0Test",
+              "RecoveryEvidenceP0Test",
+              "TxnOrchestratorFactoryTest",
+              "TxnPipelineCoverageTest",
+              "TxnWALReaderRecoveryTest",
+              "TransactionCrashRecoveryTest",
+              "CatalogLevelTxnOrchestratorTest",
+              "DistributedTxnHaE2ETest",
+              "FastPathWalRecoveryTest",
+              "DynamicMmapStoreWalPolicyTest",
+              "CrossShardTwoPhaseCommitE2ETest",
+              "ServerTxnCoordinatorE2ETest",
+              "VectorColdStoreE2ETest",
+              "VectorWriteDecoupleE2ETest",
+          }
+          started_ns = int(os.environ["P0_REPORT_START_NS"])
+          reports = Path("rawwise-core/target/surefire-reports")
+          suites = {}
+          for report in reports.glob("TEST-*.xml"):
+              root = ET.parse(report).getroot()
+              for suite in root.iter("testsuite"):
+                  name = suite.attrib["name"]
+                  owner = name.rsplit(".", 1)[-1].split("$", 1)[0]
+                  if owner not in expected:
+                      continue
+                  if report.stat().st_mtime_ns < started_ns:
+                      raise SystemExit(f"Stale P0 report: {report}")
+                  if name in suites:
+                      raise SystemExit(f"Duplicate P0 suite: {name}")
+                  counts = tuple(int(suite.attrib[key]) for key in
+                                 ("tests", "failures", "errors", "skipped"))
+                  if any(value < 0 for value in counts) or any(counts[1:]):
+                      raise SystemExit(f"Unsuccessful P0 suite: {name}: {counts}")
+                  suites[name] = (owner, counts)
+
+          total = 0
+          for owner in sorted(expected):
+              members = {name: counts for name, (test, counts) in suites.items()
+                         if test == owner}
+              leaves = {name: counts for name, counts in members.items()
+                        if not any(other.startswith(name + "$") for other in members)}
+              tests = sum(counts[0] for counts in leaves.values())
+              if tests <= 0:
+                  raise SystemExit(f"Missing or empty P0 reports: {owner}")
+              total += tests
+              print(f"{owner}: tests={tests}, failures=0, errors=0, skipped=0 "
+                    f"({len(leaves)} leaf suites)")
+          print(f"P0 safety regression: {total} tests, zero failures/errors/skips")
+          PY
+
+      - name: Upload P0 safety reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: p0-safety-reports
+          path: rawwise-core/target/surefire-reports/TEST-*.xml
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: Check formatting
         run: mvn -B -ntp spotless:check
 
       - name: Build
-        run: mvn -B -ntp -DskipTests package
+        run: mvn -B -ntp -Dspotless.skip=true -DskipTests package
 
       - name: Upload artifacts
         if: success()

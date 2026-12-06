@@ -188,21 +188,41 @@ public class JVectorVectorIndex implements VectorIndex {
                         BuildScoreProvider.vts.createFloatVector(queryEmbedding);
                 List<VectorSearchResult> hotResults = idx.hotBuffer.search(queryVector, topK);
                 for (VectorSearchResult r : hotResults) {
-                    merged.put(r.entryKey(), r);
+                    ColdVectorEntry entry = idx.hotBuffer.extractEntry(r.entryKey());
+                    merged.put(
+                            r.entryKey(),
+                            new VectorSearchResult(
+                                    r.entryKey(),
+                                    r.l0Abstract(),
+                                    cosineSimilarity(queryEmbedding, entry.embedding())));
                 }
 
                 List<SearchCandidate> mainCandidates =
                         idx.mainIndex.search(queryEmbedding, topK * 2);
                 for (SearchCandidate candidate : mainCandidates) {
-                    if (merged.containsKey(candidate.entryKey())) continue;
-                    float[] originalVector = readOriginalVector(idx, candidate.entryKey());
+                    String key = candidate.entryKey();
+                    if (idx.hotBuffer.keyToOrd.containsKey(key)
+                            || idx.mainIndex.getLocation(key) != VectorLocation.WARM
+                            || merged.containsKey(key)) continue;
+                    float[] originalVector = idx.mainIndex.getVector(key);
                     if (originalVector == null) continue;
                     float score = cosineSimilarity(queryEmbedding, originalVector);
-                    String l0 = idx.hotBuffer.getL0Abstract(candidate.entryKey());
-                    merged.put(
-                            candidate.entryKey(),
-                            new VectorSearchResult(
-                                    candidate.entryKey(), l0 != null ? l0 : "", score));
+                    merged.put(key, new VectorSearchResult(key, "", score));
+                }
+                VectorColdStore cs = this.coldStore;
+                if (cs != null) {
+                    metrics.recordColdSearch();
+                    for (VectorSearchResult result :
+                            cs.search(
+                                    namespace,
+                                    queryEmbedding,
+                                    topK,
+                                    key ->
+                                            !idx.hotBuffer.keyToOrd.containsKey(key)
+                                                    && idx.mainIndex.getLocation(key)
+                                                            != VectorLocation.WARM)) {
+                        merged.putIfAbsent(result.entryKey(), result);
+                    }
                 }
             } finally {
                 idx.readLock.unlock();
@@ -303,7 +323,6 @@ public class JVectorVectorIndex implements VectorIndex {
         if (idx == null) return;
 
         Map<String, ColdVectorEntry> deduped = new LinkedHashMap<>();
-        Map<String, ColdVectorEntry> hotExtracted = new LinkedHashMap<>();
         idx.writeLock.lock();
         try {
             idx.ensureOpen();
@@ -312,25 +331,25 @@ public class JVectorVectorIndex implements VectorIndex {
                 ColdVectorEntry hotEntry = idx.hotBuffer.extractEntry(key);
                 if (hotEntry != null) {
                     deduped.put(key, hotEntry);
-                    hotExtracted.put(key, hotEntry);
                     continue;
                 }
-                float[] vector = readOriginalVector(idx, key);
-                String l0 = idx.hotBuffer.getL0Abstract(key);
+                if (idx.mainIndex.getLocation(key) != VectorLocation.WARM) continue;
+                float[] vector = idx.mainIndex.getVector(key);
                 if (vector != null) {
-                    deduped.put(key, new ColdVectorEntry(key, vector, l0 != null ? l0 : ""));
+                    deduped.put(key, new ColdVectorEntry(key, vector, ""));
                 }
             }
 
             if (deduped.isEmpty()) return;
 
             String fragmentId = UUID.randomUUID().toString();
-            cs.write(namespace, fragmentId, new ArrayList<>(deduped.values()));
-
-            for (String key : hotExtracted.keySet()) {
-                idx.hotBuffer.remove(key);
+            if (!cs.tryWrite(namespace, fragmentId, new ArrayList<>(deduped.values()))) {
+                throw new IllegalStateException(
+                        "Cold store rejected vector flush for namespace=" + namespace);
             }
+
             for (String key : deduped.keySet()) {
+                idx.hotBuffer.remove(key);
                 idx.mainIndex.updateLocation(key, VectorLocation.COLD, "lance://" + fragmentId);
             }
         } finally {
@@ -366,8 +385,9 @@ public class JVectorVectorIndex implements VectorIndex {
         for (var entry : namespaceIndices.entrySet()) {
             String namespace = entry.getKey();
             NamespaceVectorIndex idx = entry.getValue();
+            idx.writeLock.lock();
             try {
-                if (idx.hotBuffer.size() > 0) {
+                if (!idx.closed && idx.hotBuffer.size() > 0) {
                     log.info(
                             "Flushing {} hot buffer entries to disk for namespace={}",
                             idx.hotBuffer.size(),
@@ -376,6 +396,8 @@ public class JVectorVectorIndex implements VectorIndex {
                 }
             } catch (Exception e) {
                 log.warn("Failed to flush hot buffer to disk for namespace={}", namespace, e);
+            } finally {
+                idx.writeLock.unlock();
             }
         }
     }
@@ -671,21 +693,6 @@ public class JVectorVectorIndex implements VectorIndex {
         return 2.0 * (1.0 - dot / (Math.sqrt(normA) * Math.sqrt(normB)));
     }
 
-    private float[] readOriginalVector(NamespaceVectorIndex idx, String entryKey) {
-        Integer ordinal = idx.hotBuffer.keyToOrd.get(entryKey);
-        if (ordinal != null) {
-            return idx.hotBuffer.getVectorArray(ordinal);
-        }
-        float[] v = idx.mainIndex.getVector(entryKey);
-        if (v != null) return v;
-        VectorColdStore cs = this.coldStore;
-        if (cs != null) {
-            metrics.recordColdSearch();
-            return cs.readVector(idx.namespace, entryKey);
-        }
-        return null;
-    }
-
     private static float cosineSimilarity(float[] a, float[] b) {
         float dot = 0, normA = 0, normB = 0;
         for (int i = 0; i < a.length; i++) {
@@ -724,26 +731,34 @@ public class JVectorVectorIndex implements VectorIndex {
     private void recoverHotBuffer(NamespaceVectorIndex idx) {
         List<String> pendingKeys = idx.hotTracker.loadKeys();
         int recovered = 0;
+        int alreadyCold = 0;
         for (String key : pendingKeys) {
-            float[] vector = readOriginalVector(idx, key);
+            if (idx.mainIndex.getLocation(key) == VectorLocation.COLD) {
+                alreadyCold++;
+                continue;
+            }
+            float[] vector = idx.mainIndex.getVector(key);
             if (vector != null) {
                 idx.hotBuffer.add(key, vector, "");
                 recovered++;
             }
         }
-        if (recovered == 0 && !pendingKeys.isEmpty()) {
-            log.warn(
-                    "Recovered 0/{} hot buffer entries for namespace={} — vectors were lost (likely service was killed before flush). Re-ingest required.",
-                    pendingKeys.size(),
-                    idx.namespace);
-            idx.hotTracker.clear();
-        } else {
-            log.info(
-                    "Recovered {}/{} hot buffer entries for namespace={}",
-                    recovered,
-                    pendingKeys.size(),
-                    idx.namespace);
+        int pendingHot = pendingKeys.size() - alreadyCold;
+        if (pendingHot > 0) {
+            if (recovered == 0) {
+                log.warn(
+                        "Recovered 0/{} hot buffer entries for namespace={}",
+                        pendingHot,
+                        idx.namespace);
+            } else {
+                log.info(
+                        "Recovered {}/{} hot buffer entries for namespace={}",
+                        recovered,
+                        pendingHot,
+                        idx.namespace);
+            }
         }
+        if (recovered == 0) idx.hotTracker.clear();
     }
 
     class NamespaceVectorIndex implements AutoCloseable {
@@ -882,11 +897,6 @@ public class JVectorVectorIndex implements VectorIndex {
                 embedding[i] = vf.get(i);
             }
             return new ColdVectorEntry(entryKey, embedding, ordToL0.getOrDefault(ordinal, ""));
-        }
-
-        String getL0Abstract(String entryKey) {
-            Integer ordinal = keyToOrd.get(entryKey);
-            return ordinal != null ? ordToL0.get(ordinal) : null;
         }
 
         float[] getVectorArray(int ordinal) {

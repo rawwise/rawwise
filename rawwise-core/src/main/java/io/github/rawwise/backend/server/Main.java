@@ -77,8 +77,8 @@ public class Main {
     public static final String BACKEND_NODE_SERVER_PORT_KEY = "rawwise.backend.node.server-port";
     public static final String BACKEND_NODE_ID_KEY = "rawwise.backend.node.id";
 
-    private final SparkSession spark;
-    private final JobScheduler jobScheduler;
+    private SparkSession spark;
+    private JobScheduler jobScheduler;
     private SessionStore sessionStore;
     private BackpressureManager backpressureManager;
     private LoadCollector loadCollector;
@@ -110,7 +110,19 @@ public class Main {
         this.port = port;
         this.config = config;
         this.shutdownLatch = new CountDownLatch(1);
+        try {
+            initialize(noSpark);
+        } catch (RuntimeException | Error failure) {
+            try {
+                shutdown(false);
+            } catch (RuntimeException | Error cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
+    }
 
+    private void initialize(boolean noSpark) {
         StorageRegistry.registerDefaults();
         WriterFactoryBootstrap.registerAll();
 
@@ -270,12 +282,43 @@ public class Main {
                     executorChannelMap.put(String.valueOf(i), executorChannels.get(i));
                 }
                 int grpcTimeoutSeconds = 30;
-                serverTxnCoordinator =
+                io.github.rawwise.engine.txn.ingest.CommitLedgerStore ledgerStore = null;
+                io.github.rawwise.engine.txn.ingest.GlobalCommitMarkerStore markerStore = null;
+                io.github.rawwise.metastore.Metastore txnMetastore = null;
+                String metastoreType =
+                        (String) config.asMap().getOrDefault("rawwise.metastore.type", "inmemory");
+                if ("grpc".equals(metastoreType)) {
+                    Map<String, Object> msCfg = config.asMap();
+                    String msHost =
+                            (String) msCfg.getOrDefault("rawwise.metastore.grpc-host", "localhost");
+                    int msPort = parseIntOrDefault(msCfg, "rawwise.metastore.grpc-port", 9001);
+                    txnMetastore = createManagedMetastoreClient(msHost, msPort);
+                    ledgerStore =
+                            new io.github.rawwise.engine.txn.ingest.MetastoreCommitLedgerStore(
+                                    txnMetastore);
+                    markerStore =
+                            new io.github.rawwise.engine.txn.ingest
+                                    .MetastoreGlobalCommitMarkerStore(txnMetastore);
+                } else {
+                    log.warn(
+                            "ServerTxnCoordinator has no durable commit ledger (metastore.type={});"
+                                    + " cross-shard batch commits will be rejected",
+                            metastoreType);
+                }
+                var coordinator =
                         new DefaultServerTxnCoordinator(
-                                executorChannelMap, routingCoordinator, grpcTimeoutSeconds);
-                RawWiseDataSource.ServerTxnCoordinatorHolder.setCoordinator(serverTxnCoordinator);
+                                executorChannelMap,
+                                routingCoordinator,
+                                grpcTimeoutSeconds,
+                                ledgerStore,
+                                markerStore,
+                                tokenValidator instanceof MetastoreTokenValidator
+                                        ? txnMetastore
+                                        : null);
+                coordinator.recoverOnStartup();
+                serverTxnCoordinator = coordinator;
             } catch (Exception e) {
-                log.warn("Failed to initialize ServerTxnCoordinator: {}", e.getMessage());
+                throw new IllegalStateException("Failed to initialize ServerTxnCoordinator", e);
             }
         }
 
@@ -353,6 +396,9 @@ public class Main {
         this.grpcServer = rawBuilder.build();
 
         txnEngineConfig.logStartupInfo();
+        if (serverTxnCoordinator != null) {
+            RawWiseDataSource.ServerTxnCoordinatorHolder.setCoordinator(serverTxnCoordinator);
+        }
     }
 
     private ClusterManagementServiceImpl createClusterManagementService(RawWiseConfig cfg) {
@@ -443,6 +489,19 @@ public class Main {
     }
 
     public void start() throws Exception {
+        try {
+            startAndAwait();
+        } catch (Exception | Error failure) {
+            try {
+                shutdown();
+            } catch (Exception | Error cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
+    }
+
+    private void startAndAwait() throws Exception {
         if (haCoordinator != null) {
             boolean acquired = haCoordinator.tryAcquireActive();
             haCoordinator.start();
@@ -1057,7 +1116,7 @@ public class Main {
         return c;
     }
 
-    private static io.github.rawwise.governance.auth.AuthMetastore createAuthMetastore(
+    private io.github.rawwise.governance.auth.AuthMetastore createAuthMetastore(
             RawWiseConfig config) {
         Map<String, Object> cfg = config.asMap();
         String metastoreType = (String) cfg.getOrDefault("rawwise.metastore.type", "inmemory");
@@ -1065,7 +1124,7 @@ public class Main {
         if ("grpc".equals(metastoreType)) {
             String host = (String) cfg.getOrDefault("rawwise.metastore.grpc-host", "localhost");
             int port = parseIntOrDefault(cfg, "rawwise.metastore.grpc-port", 9001);
-            store = new io.github.rawwise.metastore.GrpcMetastoreClient(host, port);
+            store = createManagedMetastoreClient(host, port);
         } else {
             store = new io.github.rawwise.metastore.InMemoryMetastore();
         }
@@ -1073,8 +1132,34 @@ public class Main {
     }
 
     public void shutdown() {
+        shutdown(true);
+    }
+
+    private void shutdown(boolean closeStores) {
         log.info("Backend server shutting down");
         shutdownLatch.countDown();
+
+        if (grpcServer != null) {
+            grpcServer.shutdown();
+            try {
+                if (!grpcServer.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS)) {
+                    grpcServer.shutdownNow();
+                    if (!grpcServer.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS)) {
+                        log.error("gRPC termination unconfirmed; preserving backend dependencies");
+                        return;
+                    }
+                }
+            } catch (InterruptedException e) {
+                grpcServer.shutdownNow();
+                Thread.currentThread().interrupt();
+                log.error("Interrupted while draining gRPC; preserving backend dependencies", e);
+                return;
+            }
+        }
+
+        if (jobScheduler != null) {
+            jobScheduler.shutdown();
+        }
 
         if (haCoordinator != null) {
             try {
@@ -1128,18 +1213,6 @@ public class Main {
             healthServer.stop();
         }
 
-        if (grpcServer != null) {
-            grpcServer.shutdown();
-            try {
-                if (!grpcServer.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS)) {
-                    grpcServer.shutdownNow();
-                }
-            } catch (InterruptedException e) {
-                grpcServer.shutdownNow();
-                Thread.currentThread().interrupt();
-            }
-        }
-
         for (ManagedChannel ch : executorChannels) {
             ch.shutdown();
         }
@@ -1156,15 +1229,13 @@ public class Main {
             }
         }
 
-        if (jobScheduler != null) {
-            jobScheduler.shutdown();
-        }
-
         if (spark != null) {
             spark.stop();
         }
 
-        io.github.rawwise.engine.storage.DynamicMmapStoreFactory.closeAll();
+        if (closeStores) {
+            io.github.rawwise.engine.storage.DynamicMmapStoreFactory.closeAll();
+        }
 
         log.info("Backend server shutdown complete");
     }
