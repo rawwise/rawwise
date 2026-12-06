@@ -5,6 +5,10 @@ import io.github.rawwise.engine.storage.ingestion.IngestionWriteOperations;
 import io.github.rawwise.engine.storage.ingestion.SinkFatalException;
 import io.github.rawwise.engine.storage.ingestion.SinkRetryableException;
 import io.github.rawwise.engine.storage.table.TableStore;
+import io.github.rawwise.engine.txn.ingest.GlobalCommitMarker;
+import io.github.rawwise.engine.txn.ingest.MarkerState;
+import io.github.rawwise.engine.txn.ingest.ShardStatus;
+import io.github.rawwise.txn.BatchShardIdentity;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -12,7 +16,158 @@ import java.util.Set;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
-class DynamicMmapStoreLmdbOps implements IngestionWriteOperations {
+public class DynamicMmapStoreLmdbOps implements IngestionWriteOperations {
+
+    public static byte[] stageShard(
+            TableStore table,
+            String instanceId,
+            List<byte[]> keys,
+            List<byte[]> values,
+            byte[] receipt,
+            Runnable syncWal) {
+        synchronized (table) {
+            byte[] existing = queryShard(table, instanceId);
+            if (existing != null) return existing;
+            LmdbInstance writable = table.getCurrentWritableInstance();
+            if (writable == null) throw new IllegalStateException("No writable table instance");
+            var dir = writable.path().getParent().resolve(".batch-staging");
+            syncWal.run();
+            var pending = new LmdbInstance(instanceId, dir, writable.maxBytes());
+            boolean registered = false;
+            try {
+                if (!pending.batchPut(keys, values, receipt).isAllSuccess()) {
+                    throw new IllegalStateException("Unable to write staged shard " + instanceId);
+                }
+                pending.syncBatchShard();
+                table.addPendingInstance(pending);
+                registered = true;
+                return receipt;
+            } finally {
+                if (!registered) pending.close();
+            }
+        }
+    }
+
+    public static byte[] queryShard(TableStore table, String instanceId) {
+        if (!instanceId.matches("batch-shard-[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("Not a batch shard reference");
+        }
+        synchronized (table) {
+            var pending = table.getPendingInstance(instanceId);
+            if (pending != null) return pending.batchShardReceipt();
+            var writable = table.getCurrentWritableInstance();
+            if (writable == null) throw new IllegalStateException("No writable table instance");
+            var dir = writable.path().getParent().resolve(".batch-staging");
+            if (!java.nio.file.Files.isRegularFile(dir.resolve(instanceId).resolve("data.mdb"))) {
+                return null;
+            }
+            pending = new LmdbInstance(instanceId, dir, writable.maxBytes());
+            boolean registered = false;
+            try {
+                byte[] receipt = pending.batchShardReceipt();
+                if (receipt != null) {
+                    // A previous destroy attempt may have left the lock file and a read-only LMDB.
+                    if (!pending.isReadOnly()) pending.syncBatchShard();
+                    table.addPendingInstance(pending);
+                    registered = true;
+                }
+                return receipt;
+            } finally {
+                if (!registered) pending.close();
+            }
+        }
+    }
+
+    public static String batchShardInstanceId(io.github.rawwise.txn.BatchShardIdentity identity) {
+        var canonical =
+                identity.toBuilder()
+                        .setUnknownFields(com.google.protobuf.UnknownFieldSet.getDefaultInstance())
+                        .build();
+        try {
+            return TableStore.batchShardInstanceId(
+                    java.util.HexFormat.of()
+                            .formatHex(
+                                    java.security.MessageDigest.getInstance("SHA-256")
+                                            .digest(canonical.toByteArray())));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    public static void recoverBatchShards(
+            TableStore table,
+            io.github.rawwise.engine.txn.ingest.MetastoreGlobalCommitMarkerStore decisions)
+            throws java.io.IOException {
+        synchronized (table) {
+            var writable = table.getCurrentWritableInstance();
+            if (writable == null) return;
+            var dir = writable.path().getParent().resolve(".batch-staging");
+            if (!java.nio.file.Files.isDirectory(dir)) return;
+            try (var paths = java.nio.file.Files.list(dir)) {
+                for (var path : paths.toList()) {
+                    String id = path.getFileName().toString();
+                    if (!id.matches("batch-shard-[0-9a-f]{64}")) continue;
+                    try {
+                        byte[] bytes = queryShard(table, id);
+                        if (bytes == null) continue;
+                        var receipt = io.github.rawwise.txn.BatchShardStage.parseFrom(bytes);
+                        var identity = receipt.getShard();
+                        if (!table.getTableIdentifier().equals(identity.getTableId())
+                                || !id.equals(receipt.getInstanceId())
+                                || !id.equals(batchShardInstanceId(identity))
+                                || receipt.getWriteSetDigest().size() != 32) continue;
+                        var decision =
+                                decisions.loadForTable(
+                                        identity.getTableId(), identity.getBatchId());
+                        if (decision.isEmpty()) continue;
+                        var marker = decision.get();
+                        if (marker.state() == MarkerState.ABORTED) {
+                            var instance = table.getPendingInstance(id);
+                            table.removePendingInstanceReference(id);
+                            instance.destroy();
+                        } else if (isSupersededStage(marker, identity, id)) {
+                            var instance = table.getPendingInstance(id);
+                            if (!path.equals(instance.path())
+                                    || !java.nio.file.Files.isDirectory(
+                                            path, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                                continue;
+                            table.removePendingInstanceReference(id);
+                            try {
+                                instance.destroyStagedShard();
+                            } finally {
+                                instance.close();
+                            }
+                        }
+                        // Reopened data remains PENDING; only a complete global read view exposes
+                        // it.
+                    } catch (Exception e) {
+                        log.warn("Could not reconcile batch shard {}; leaving it for retry", id, e);
+                    }
+                }
+            }
+        }
+    }
+
+    private static boolean isSupersededStage(
+            GlobalCommitMarker marker, BatchShardIdentity identity, String candidateId) {
+        if (!marker.isCommitted()
+                || identity.getRoutingGeneration().isBlank()
+                || !"v1".equals(marker.markerVersion())) return false;
+
+        // Decisions are immutable. Only an explicit replacement for this shard proves it lost.
+        var shardIds = new HashSet<Integer>();
+        var instanceIds = new HashSet<String>();
+        for (var ref : marker.shards()) {
+            if (ref.shardId() < 0
+                    || ref.status() != ShardStatus.DATA_DURABLE
+                    || !shardIds.add(ref.shardId())
+                    || ref.dataRefs().size() != 1) return false;
+            String instanceId = ref.dataRefs().getFirst();
+            if (!instanceId.matches("batch-shard-[0-9a-f]{64}") || !instanceIds.add(instanceId))
+                return false;
+        }
+        return shardIds.contains(identity.getShardId()) && !instanceIds.contains(candidateId);
+    }
 
     private final DynamicMmapStore store;
 
@@ -136,6 +291,7 @@ class DynamicMmapStoreLmdbOps implements IngestionWriteOperations {
 
         List<String> instanceIds = new ArrayList<>(tableStore.pendingInstances().keySet());
         for (String instanceId : instanceIds) {
+            if (TableStore.isBatchShardInstance(instanceId)) continue;
             if (committedIds.contains(instanceId)) {
                 try {
                     tableStore.recoverCommittedInstance(instanceId);

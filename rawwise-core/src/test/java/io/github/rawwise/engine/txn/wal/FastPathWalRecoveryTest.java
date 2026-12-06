@@ -1,6 +1,7 @@
 package io.github.rawwise.engine.txn.wal;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 import io.github.rawwise.backend.wal.DefaultWALRecord;
 import io.github.rawwise.backend.wal.TxnWALRecord;
@@ -12,6 +13,7 @@ import io.github.rawwise.engine.storage.LmdbInstance;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -59,13 +61,16 @@ class FastPathWalRecoveryTest {
         byte[] key3 = "key-003".getBytes(StandardCharsets.UTF_8);
         byte[] value3 = "value-003".getBytes(StandardCharsets.UTF_8);
 
-        appendFastPathWriteRecord(wal, commitTs1, tableId, key1, value1, "INSERT");
-        appendFastPathWriteRecord(wal, commitTs2, tableId, key2, value2, "INSERT");
-        appendFastPathCommitMarker(wal, 1L, tableId);
+        try {
+            await().atMost(5, TimeUnit.SECONDS).until(wal::isRunning);
+            appendFastPathWriteRecord(wal, commitTs1, tableId, key1, value1, "INSERT");
+            appendFastPathWriteRecord(wal, commitTs2, tableId, key2, value2, "INSERT");
+            appendFastPathCommitMarker(wal, 1L, tableId);
 
-        appendFastPathWriteRecord(wal, commitTs3, tableId, key3, value3, "UPDATE");
-
-        wal.close();
+            appendFastPathWriteRecord(wal, commitTs3, tableId, key3, value3, "UPDATE");
+        } finally {
+            wal.close();
+        }
 
         NwlBackedFastPathWalReader reader = new NwlBackedFastPathWalReader(walDir.toString());
         List<FastPathWalReader.FastPathReplayEntry> entries = reader.scanReplayEntries();
@@ -85,43 +90,35 @@ class FastPathWalRecoveryTest {
 
         LmdbInstance instance = new LmdbInstance("test-instance", lmdbBase, 64L * 1024L * 1024L);
 
-        int successCount = 0;
-        for (FastPathWalReader.FastPathReplayEntry entry : entries) {
-            if ("DELETE".equals(entry.writeType()) || entry.valueBytes() == null) {
-                continue;
+        try {
+            int successCount = 0;
+            for (FastPathWalReader.FastPathReplayEntry entry : entries) {
+                if ("DELETE".equals(entry.writeType()) || entry.valueBytes() == null) {
+                    continue;
+                }
+                LmdbInstance.PutStatus status = instance.put(entry.keyBytes(), entry.valueBytes());
+                if (status == LmdbInstance.PutStatus.SUCCESS) {
+                    successCount++;
+                }
             }
-            LmdbInstance.PutStatus status = instance.put(entry.keyBytes(), entry.valueBytes());
-            if (status == LmdbInstance.PutStatus.SUCCESS) {
-                successCount++;
-            }
+
+            assertThat(successCount).isEqualTo(3);
+
+            byte[] readValue1 = instance.get(key1);
+            byte[] readValue2 = instance.get(key2);
+            byte[] readValue3 = instance.get(key3);
+
+            assertThat(readValue1).isNotNull();
+            assertThat(new String(readValue1, StandardCharsets.UTF_8)).isEqualTo("value-001");
+
+            assertThat(readValue2).isNotNull();
+            assertThat(new String(readValue2, StandardCharsets.UTF_8)).isEqualTo("value-002");
+
+            assertThat(readValue3).isNotNull();
+            assertThat(new String(readValue3, StandardCharsets.UTF_8)).isEqualTo("value-003");
+        } finally {
+            instance.close();
         }
-
-        assertThat(successCount).isEqualTo(3);
-
-        byte[] readValue1 = instance.get(key1);
-        byte[] readValue2 = instance.get(key2);
-        byte[] readValue3 = instance.get(key3);
-
-        assertThat(readValue1).isNotNull();
-        assertThat(new String(readValue1, StandardCharsets.UTF_8)).isEqualTo("value-001");
-
-        assertThat(readValue2).isNotNull();
-        assertThat(new String(readValue2, StandardCharsets.UTF_8)).isEqualTo("value-002");
-
-        assertThat(readValue3).isNotNull();
-        assertThat(new String(readValue3, StandardCharsets.UTF_8)).isEqualTo("value-003");
-
-        instance.close();
-
-        System.out.println("=== FastPath WAL 恢复测试通过 ===");
-        System.out.println("WAL 文件路径: " + walDir);
-        System.out.println("LMDB 路径: " + lmdbBase);
-        System.out.println("Replay entries: " + entries.size());
-        System.out.println("成功 replay 到 LMDB: " + successCount + " 条");
-        System.out.println("验证读取:");
-        System.out.println("  key-001 -> " + new String(readValue1, StandardCharsets.UTF_8));
-        System.out.println("  key-002 -> " + new String(readValue2, StandardCharsets.UTF_8));
-        System.out.println("  key-003 -> " + new String(readValue3, StandardCharsets.UTF_8));
     }
 
     @Test
@@ -134,8 +131,8 @@ class FastPathWalRecoveryTest {
     }
 
     @Test
-    @DisplayName("DELETE typerecordin replay beskip")
-    void testDeleteRecordsSkippedDuringReplay() throws Exception {
+    @DisplayName("DELETE replay preserves its commit timestamp in a tombstone")
+    void testDeleteRecordsReplayAsTombstone() throws Exception {
         Path walDir = tempDir.resolve("wal/fastpath");
         Path lmdbBase = tempDir.resolve("lmdb");
         java.nio.file.Files.createDirectories(walDir);
@@ -163,11 +160,14 @@ class FastPathWalRecoveryTest {
         byte[] key1 = "del-key".getBytes(StandardCharsets.UTF_8);
         byte[] value1 = "del-value".getBytes(StandardCharsets.UTF_8);
 
-        appendFastPathWriteRecord(wal, 2001L, tableId, key1, value1, "INSERT");
-        appendFastPathWriteRecord(wal, 2002L, tableId, key1, null, "DELETE");
-        appendFastPathCommitMarker(wal, 2L, tableId);
-
-        wal.close();
+        try {
+            await().atMost(5, TimeUnit.SECONDS).until(wal::isRunning);
+            appendFastPathWriteRecord(wal, 2001L, tableId, key1, value1, "INSERT");
+            appendFastPathWriteRecord(wal, 2002L, tableId, key1, null, "DELETE");
+            appendFastPathCommitMarker(wal, 2L, tableId);
+        } finally {
+            wal.close();
+        }
 
         NwlBackedFastPathWalReader reader = new NwlBackedFastPathWalReader(walDir.toString());
         List<FastPathWalReader.FastPathReplayEntry> entries = reader.scanReplayEntries();
@@ -180,22 +180,55 @@ class FastPathWalRecoveryTest {
 
         LmdbInstance instance = new LmdbInstance("del-test", lmdbBase, 64L * 1024L * 1024L);
 
-        int replayedCount = 0;
-        for (FastPathWalReader.FastPathReplayEntry entry : entries) {
-            if ("DELETE".equals(entry.writeType()) || entry.valueBytes() == null) {
-                continue;
-            }
-            LmdbInstance.PutStatus status = instance.put(entry.keyBytes(), entry.valueBytes());
-            if (status == LmdbInstance.PutStatus.SUCCESS) {
-                replayedCount++;
-            }
+        try {
+            var storage =
+                    org.mockito.Mockito.mock(io.github.rawwise.engine.storage.StorageManager.class);
+            org.mockito.Mockito.when(storage.localDirectoryExists(walDir.toString()))
+                    .thenReturn(true);
+            var recovery =
+                    new io.github.rawwise.engine.storage.RecoveryManager(
+                            io.github.rawwise.engine.storage.RecoveryManager.RecoveryContext
+                                    .builder()
+                                    .storageManager(storage)
+                                    .basePath(tempDir.toString())
+                                    .instanceMappedBytes(64L * 1024L * 1024L)
+                                    .hadoopConf(new org.apache.hadoop.conf.Configuration())
+                                    .durabilityLevel(
+                                            io.github.rawwise.engine.storage.DurabilityLevel.NODE)
+                                    .tableStoreFactory(
+                                            id ->
+                                                    org.mockito.Mockito.mock(
+                                                            io.github.rawwise.engine.storage.table
+                                                                    .TableStore.class))
+                                    .currentWritableProvider(id -> instance)
+                                    .build());
+            recovery.recoverFastPathFromWAL();
+            byte[] recovered = instance.get(key1);
+            assertThat(
+                            io.github.rawwise.engine.storage.codec.NullableValueCodec.isTombstone(
+                                    recovered))
+                    .isTrue();
+            assertThat(
+                            io.github.rawwise.engine.storage.codec.NullableValueCodec
+                                    .decodeTombstoneTimestamp(recovered))
+                    .isEqualTo(2002L);
+            recovery.recoverFastPathFromWAL();
+            assertThat(instance.get(key1)).containsExactly(recovered);
+            byte[] newerValue = "newer-committed-value".getBytes(StandardCharsets.UTF_8);
+            assertThat(instance.put(key1, newerValue)).isEqualTo(LmdbInstance.PutStatus.SUCCESS);
+            org.assertj.core.api.Assertions.assertThatThrownBy(recovery::recoverFastPathFromWAL)
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(instance.get(key1)).containsExactly(newerValue);
+        } finally {
+            instance.close();
         }
-
-        assertThat(replayedCount).isEqualTo(1);
-        assertThat(instance.get(key1)).isNotNull();
-        assertThat(new String(instance.get(key1), StandardCharsets.UTF_8)).isEqualTo("del-value");
-
-        instance.close();
+        LmdbInstance reopened = new LmdbInstance("del-test", lmdbBase, 64L * 1024 * 1024);
+        try {
+            assertThat(reopened.get(key1))
+                    .containsExactly("newer-committed-value".getBytes(StandardCharsets.UTF_8));
+        } finally {
+            reopened.close();
+        }
     }
 
     private void appendFastPathWriteRecord(

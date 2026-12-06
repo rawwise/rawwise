@@ -225,7 +225,7 @@ public final class RawWiseExecutorRoutingPlugin implements ExecutorPlugin {
         OccConfig occConfig = new OccConfig(perKeyOcc);
         TxnOrchestrator orchestrator =
                 TxnOrchestratorFactory.create(
-                        new TxnEngineConfig(TxnEngineConfig.Engine.PLAN_A),
+                        TxnEngineConfig.forExecutorPlanA(wal != null),
                         metastore,
                         lmdbInstance,
                         "rawwise",

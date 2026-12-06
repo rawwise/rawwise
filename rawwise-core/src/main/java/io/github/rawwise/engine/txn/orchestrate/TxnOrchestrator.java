@@ -26,6 +26,18 @@ import java.util.function.Function;
  */
 public interface TxnOrchestrator extends TxnLifecycle, TxnRecorder, TxnBatchCoordinator, TxnReader {
 
+    /**
+     * Retry a completed commit using durable decision evidence, without starting a new transaction.
+     */
+    default Optional<TxnResult> retryCommit(long txnId) {
+        return Optional.empty();
+    }
+
+    /** Confirm a previous abort from durable evidence without aborting an unknown transaction. */
+    default Optional<TxnResult> retryAbort(long txnId) {
+        return Optional.empty();
+    }
+
     // ================================================================
     // Batch idempotency tracking
     // ================================================================

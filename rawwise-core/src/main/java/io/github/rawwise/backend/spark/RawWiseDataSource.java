@@ -11,6 +11,7 @@ import io.github.rawwise.backend.read.ReadOptimizerChain;
 import io.github.rawwise.backend.read.ReadPruning;
 import io.github.rawwise.backend.routing.ShardAssignment;
 import io.github.rawwise.backend.server.txn.ServerTxnCoordinator;
+import io.github.rawwise.backend.shared.BackendSharedRegistry;
 import io.github.rawwise.backend.spark.routing.RoutingWriteClient;
 import io.github.rawwise.backend.spark.routing.ShardOwnerCache;
 import io.github.rawwise.backend.spark.routing.SparkMurmur3ShardResolver;
@@ -26,10 +27,15 @@ import io.github.rawwise.engine.storage.codec.NullableValueCodec;
 import io.github.rawwise.engine.storage.table.TableStore;
 import io.github.rawwise.engine.storage.table.key.KeyCodec;
 import io.github.rawwise.engine.txn.IsolationLevel;
+import io.github.rawwise.engine.txn.ingest.GlobalCommitMarkerStore;
+import io.github.rawwise.engine.txn.ingest.MetastoreGlobalCommitMarkerStore;
 import io.github.rawwise.engine.txn.state.TxnContext;
 import io.github.rawwise.engine.txn.state.TxnContextHolder;
+import io.github.rawwise.governance.config.ConfigLoader;
 import io.github.rawwise.governance.config.RawWiseOptions;
 import io.github.rawwise.governance.config.TxnEngineConfig;
+import io.github.rawwise.metastore.GrpcMetastoreClient;
+import io.github.rawwise.metastore.Metastore;
 import io.github.rawwise.model.expression.Expression;
 import io.github.rawwise.model.op.Find;
 import io.github.rawwise.model.op.KvScan;
@@ -37,7 +43,10 @@ import io.github.rawwise.model.op.Read;
 import io.github.rawwise.model.record.*;
 import io.github.rawwise.model.record.Record;
 import java.io.IOException;
+import java.io.Serializable;
+import java.io.UncheckedIOException;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.spark.SparkConf;
@@ -70,6 +79,38 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
     public static final String KEY_COLUMN = "key";
     public static final String VALUE_COLUMN = "value";
     static final boolean ASSUME_PARTITION_IS_SHARD_DEFAULT = false;
+
+    private record LocalBatchOwner(UUID binding, TableStore table) {}
+
+    private static final Map<String, Map<String, LocalBatchOwner>> LOCAL_BATCH_OWNERS =
+            new ConcurrentHashMap<>();
+
+    /** Bind an actual staged table to its executor ID in this JVM only. */
+    public static AutoCloseable registerLocalBatchOwner(String executorId, TableStore table) {
+        String tableId = table.getTableIdentifier();
+        var owner = new LocalBatchOwner(UUID.randomUUID(), table);
+        LOCAL_BATCH_OWNERS.compute(
+                tableId,
+                (ignored, owners) -> {
+                    var updated =
+                            owners == null
+                                    ? new HashMap<String, LocalBatchOwner>()
+                                    : new HashMap<>(owners);
+                    if (updated.putIfAbsent(executorId, owner) != null) {
+                        throw new IllegalStateException(
+                                "Batch owner already registered: " + executorId);
+                    }
+                    return Map.copyOf(updated);
+                });
+        return () ->
+                LOCAL_BATCH_OWNERS.computeIfPresent(
+                        tableId,
+                        (ignored, owners) -> {
+                            var updated = new HashMap<>(owners);
+                            updated.remove(executorId, owner);
+                            return updated.isEmpty() ? null : Map.copyOf(updated);
+                        });
+    }
 
     public static void installLazyUpdateReadEnhancer(LazyUpdateReadEnhancer enhancer) {
         RawWiseScanBuilder.installLazyUpdateReadEnhancer(enhancer);
@@ -182,8 +223,9 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
     public Table getTable(
             StructType schema, Transform[] partitions, Map<String, String> properties) {
         CaseInsensitiveStringMap options = new CaseInsensitiveStringMap(properties);
-        String warehousePath = io.github.rawwise.governance.config.WarehousePathResolver.resolve();
-        String basePath = options.getOrDefault(OPTION_PATH, warehousePath);
+        String basePath = options.get(OPTION_PATH);
+        if (basePath == null)
+            basePath = io.github.rawwise.governance.config.WarehousePathResolver.resolve();
         String tableIdentifier = options.getOrDefault(OPTION_TABLE, "");
         String storeId = options.getOrDefault(OPTION_STORE_ID, "spark");
         StructType effectiveSchema = schema != null ? schema : DEFAULT_SCHEMA;
@@ -259,7 +301,8 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
         private final TableMeta tableMeta;
 
         private final DataBlockListProvider blockListProvider;
-        private final DefaultPlanner readPlanner;
+        private final GlobalCommitMarkerStore decisions;
+        private InputPartition[] plannedPartitions;
         private org.apache.spark.sql.sources.Filter[] filtersForPruning =
                 new org.apache.spark.sql.sources.Filter[0];
         private ReadPruning.KeyPruningSpec cachedPruningSpec =
@@ -302,16 +345,18 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
                     tableIdentifier,
                     schema,
                     tableMeta,
-                    new LocalTableStoreBlockListProvider());
+                    new LocalTableStoreBlockListProvider(),
+                    null);
         }
 
-        private RawWiseScanBuilder(
+        RawWiseScanBuilder(
                 String basePath,
                 String storeId,
                 String tableIdentifier,
                 StructType schema,
                 TableMeta tableMeta,
-                DataBlockListProvider blockListProvider) {
+                DataBlockListProvider blockListProvider,
+                GlobalCommitMarkerStore decisions) {
             this.basePath = basePath;
             this.storeId = storeId;
             this.tableIdentifier =
@@ -324,8 +369,8 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
                                     : "unknown");
             this.schema = schema;
             this.tableMeta = tableMeta;
+            this.decisions = decisions;
             this.blockListProvider = blockListProvider;
-            this.readPlanner = new DefaultPlanner(blockListProvider, new ReadOptimizerChain());
             log.info(
                     "RawWiseScanBuilder constructed: basePath={}, storeId={}, tableIdentifier={}, tableMeta.tableName={}",
                     basePath,
@@ -355,7 +400,44 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
         }
 
         @Override
-        public InputPartition[] planInputPartitions() {
+        public synchronized InputPartition[] planInputPartitions() {
+            if (plannedPartitions == null) {
+                plannedPartitions = planOnce();
+            }
+            return plannedPartitions.clone();
+        }
+
+        private InputPartition[] planOnce() {
+            String markerTableId = markerTableId();
+            Map<String, LocalBatchOwner> localOwners =
+                    LOCAL_BATCH_OWNERS.getOrDefault(markerTableId, Map.of());
+            Map<String, TableStore> ownerTables = new HashMap<>();
+            localOwners.forEach((id, owner) -> ownerTables.put(id, owner.table()));
+            TableStore.BatchReadView view = captureBatchView(markerTableId, ownerTables);
+            Map<String, BatchOwnerRef> stagedOwners = new HashMap<>();
+            List<DataBlock> stagedBlocks = new ArrayList<>();
+            if (view != null) {
+                var ownersByTable = new IdentityHashMap<TableStore, BatchOwnerRef>();
+                localOwners.forEach(
+                        (id, owner) ->
+                                ownersByTable.put(
+                                        owner.table(),
+                                        new BatchOwnerRef(markerTableId, id, owner.binding())));
+                view.committedBlocks()
+                        .forEach(
+                                (table, blocks) -> {
+                                    BatchOwnerRef owner = ownersByTable.get(table);
+                                    for (var block : blocks) {
+                                        if (stagedOwners.putIfAbsent(block.blockId(), owner)
+                                                != null) {
+                                            throw new IllegalStateException(
+                                                    "Duplicate committed batch shard: "
+                                                            + block.blockId());
+                                        }
+                                        stagedBlocks.add(block);
+                                    }
+                                });
+            }
             log.info(
                     "planInputPartitions called: basePath={}, storeId={}, tableIdentifier={}",
                     basePath,
@@ -368,12 +450,6 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
                     filtersForPruning != null && filtersForPruning.length > 0
                             ? ReadPruning.extractKeyPruningSpec(filtersForPruning, KEY_COLUMN)
                             : ReadPruning.KeyPruningSpec.NO_PRUNING;
-
-            List<DataBlock> debugBlocks =
-                    new LocalTableStoreBlockListProvider()
-                            .listBlocks(basePath, storeId, tableIdentifier);
-            log.debug(
-                    "planInputPartitions: table={} blocks={}", tableIdentifier, debugBlocks.size());
 
             List<UpdateLogEntry> updateLogs = null;
             if (enhancer != null) {
@@ -405,10 +481,23 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
                             false,
                             cachedPruningSpec,
                             updateLogs,
-                            enhancer,
+                            stagedBlocks.isEmpty() ? enhancer : null,
                             projectedColumns);
 
-            io.github.rawwise.backend.read.ReadPlan plan = readPlanner.planReads(scanContext);
+            var planner =
+                    new DefaultPlanner(
+                            (path, store, table) -> {
+                                var blocks = new ArrayList<DataBlock>(stagedBlocks);
+                                blockListProvider.listBlocks(path, store, table).stream()
+                                        .filter(
+                                                block ->
+                                                        !TableStore.isBatchShardInstance(
+                                                                block.blockId()))
+                                        .forEach(blocks::add);
+                                return blocks;
+                            },
+                            new ReadOptimizerChain());
+            var plan = planner.planReads(scanContext);
 
             if (plan.isEmpty()) {
                 return new InputPartition[0];
@@ -452,9 +541,70 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
                                 rp.blocks(),
                                 rp.tableMeta(),
                                 rp.updateLogs(),
-                                projectedColumns);
+                                projectedColumns,
+                                rp.blocks().stream()
+                                        .filter(block -> stagedOwners.containsKey(block.blockId()))
+                                        .collect(
+                                                java.util.stream.Collectors.toMap(
+                                                        DataBlock::blockId,
+                                                        block ->
+                                                                stagedOwners.get(
+                                                                        block.blockId()))));
             }
             return partitions;
+        }
+
+        private String markerTableId() {
+            if (tableIdentifier.split("\\.", -1).length == 3) return tableIdentifier;
+            if (tableMeta != null && tableMeta.databaseName() != null) return tableMeta.fullName();
+            return tableIdentifier.contains(".")
+                    ? "rawwise." + tableIdentifier
+                    : "rawwise.default." + tableIdentifier;
+        }
+
+        private TableStore.BatchReadView captureBatchView(
+                String markerTableId, Map<String, TableStore> owners) {
+            try {
+                if (decisions != null)
+                    return TableStore.BatchReadView.capture(markerTableId, decisions, owners);
+                // The standalone backend supplies its authoritative gRPC endpoint via Spark catalog
+                // config.
+                var env = SparkEnv.get();
+                var conf = env == null ? null : env.conf();
+                var config = ConfigLoader.load(conf);
+                String catalogPrefix = "spark.sql.catalog." + markerTableId.split("\\.")[0] + ".";
+                String storeKind =
+                        conf == null
+                                ? config.get(RawWiseOptions.METASTORE_TYPE)
+                                : conf.get(
+                                        catalogPrefix + "store-kind",
+                                        config.get(RawWiseOptions.METASTORE_TYPE));
+                if ("grpc".equals(storeKind)) {
+                    String host = config.get(RawWiseOptions.METASTORE_GRPC_HOST);
+                    int port = config.get(RawWiseOptions.METASTORE_GRPC_PORT);
+                    if (conf != null) {
+                        host = conf.get(catalogPrefix + "metastore-grpc-host", host);
+                        port = conf.getInt(catalogPrefix + "metastore-grpc-port", port);
+                    }
+                    try (var metastore = new GrpcMetastoreClient(host, port)) {
+                        return TableStore.BatchReadView.capture(
+                                markerTableId,
+                                new MetastoreGlobalCommitMarkerStore(metastore),
+                                owners);
+                    }
+                }
+                Metastore shared = BackendSharedRegistry.getMetastore();
+                if (shared != null)
+                    return TableStore.BatchReadView.capture(
+                            markerTableId, new MetastoreGlobalCommitMarkerStore(shared), owners);
+                if (!owners.isEmpty())
+                    throw new IllegalStateException(
+                            "Batch marker store is unavailable for " + markerTableId);
+                return null;
+            } catch (IOException e) {
+                throw new UncheckedIOException(
+                        "Failed to capture batch read view for " + markerTableId, e);
+            }
         }
 
         private static List<String> extractProjectedColumns(StructType prunedSchema) {
@@ -495,12 +645,25 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
         }
     }
 
+    private record BatchOwnerRef(String tableId, String executorId, UUID binding)
+            implements Serializable {
+        TableStore requireTable() {
+            var owner = LOCAL_BATCH_OWNERS.getOrDefault(tableId, Map.of()).get(executorId);
+            if (owner == null || !binding.equals(owner.binding())) {
+                throw new IllegalStateException(
+                        "Planned batch owner is unavailable: " + executorId);
+            }
+            return owner.table();
+        }
+    }
+
     private record RawWiseInputPartition(
             String[] preferredHosts,
             List<DataBlock> blocks,
             TableMeta tableMeta,
             List<UpdateLogEntry> updateLogs,
-            List<String> projectedColumns)
+            List<String> projectedColumns,
+            Map<String, BatchOwnerRef> stagedOwners)
             implements InputPartition {
         @Override
         public String[] preferredLocations() {
@@ -526,8 +689,13 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
             }
             RawWiseInputPartition p = (RawWiseInputPartition) partition;
             enforceLocalLmdbRead(p);
-            DynamicMmapStore store = DynamicMmapStore.getInstance(basePath, storeId);
-            TableStore tableStore = store.tableStore(tableIdentifier);
+            p.stagedOwners().values().forEach(BatchOwnerRef::requireTable);
+            boolean hasOrdinaryBlocks =
+                    p.blocks().stream()
+                            .anyMatch(block -> !p.stagedOwners().containsKey(block.blockId()));
+            DynamicMmapStore store =
+                    hasOrdinaryBlocks ? DynamicMmapStore.getInstance(basePath, storeId) : null;
+            TableStore tableStore = store == null ? null : store.tableStore(tableIdentifier);
             return new RawWisePartitionReader(
                     store,
                     tableStore,
@@ -536,7 +704,8 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
                     schema,
                     p.updateLogs(),
                     pruningSpec,
-                    p.projectedColumns());
+                    p.projectedColumns(),
+                    p.stagedOwners());
         }
 
         private void enforceLocalLmdbRead(RawWiseInputPartition partition) {
@@ -624,6 +793,7 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
         private boolean exhausted = false;
 
         private final List<String> projectedColumns;
+        private final Map<String, BatchOwnerRef> stagedOwners;
 
         private RawWisePartitionReader(
                 DynamicMmapStore store,
@@ -633,8 +803,10 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
                 StructType schema,
                 List<UpdateLogEntry> updateLogs,
                 ReadPruning.KeyPruningSpec pruningSpec,
-                List<String> projectedColumns) {
+                List<String> projectedColumns,
+                Map<String, BatchOwnerRef> stagedOwners) {
             this.store = store;
+            this.stagedOwners = stagedOwners;
             this.tableStore = tableStore;
             this.blocks = blocks;
             this.tableMeta = tableMeta;
@@ -685,9 +857,15 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
             while (blockIndex < blocks.size()) {
                 DataBlock block = blocks.get(blockIndex);
                 blockIndex++;
+                BatchOwnerRef owner = stagedOwners.get(block.blockId());
+                if (owner == null && TableStore.isBatchShardInstance(block.blockId())) {
+                    throw new IllegalStateException(
+                            "Missing planned batch owner for " + block.blockId());
+                }
+                TableStore blockTable = owner == null ? tableStore : owner.requireTable();
                 RawWiseTable tableRef =
                         new SparkRawWiseTableRef(
-                                tableIdentifierForMeta(), tableMeta, DynamicTableInfo.EMPTY);
+                                block.tableId(), tableMeta, DynamicTableInfo.EMPTY);
                 try {
                     Read.Result result;
                     if (singleKey) {
@@ -700,9 +878,9 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
                                         .withTable(tableRef)
                                         .withDataBlocks(List.of(block))
                                         .withPrimaryKey(pkMap)
-                                        .withReader(tableStore.reader())
+                                        .withReader(blockTable.reader())
                                         .build();
-                        result = store.read(find);
+                        result = owner == null ? store.read(find) : blockTable.read(find);
                     } else {
                         KeyRange kr = block.keyRange();
                         if (kr != null
@@ -718,9 +896,9 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
                                         .withDataBlocks(List.of(block))
                                         .withKeyRange(kr)
                                         .withProjections(projectedColumns)
-                                        .withReader(tableStore.reader())
+                                        .withReader(blockTable.reader())
                                         .build();
-                        result = store.read(scan);
+                        result = owner == null ? store.read(scan) : blockTable.read(scan);
                     }
                     log.debug(
                             "fetchNextBatch: table={} block={} success={} dataSize={}",
@@ -729,7 +907,12 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
                             result.success(),
                             result.data() != null ? result.data().size() : -1);
                     if (!result.success()) {
-                        continue;
+                        throw new IllegalStateException(
+                                "Failed to read block "
+                                        + block.blockId()
+                                        + ": "
+                                        + result.message().orElse("read unsuccessful"),
+                                result.error().orElse(null));
                     }
                     List<Record> records = result.data();
                     currentRecords = records;
@@ -763,8 +946,8 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
                         }
                         return true;
                     }
-                } catch (IOException e) {
-                    throw new RuntimeException("Failed to read block " + block.blockId(), e);
+                } catch (IOException | RuntimeException e) {
+                    throw new IllegalStateException("Failed to read block " + block.blockId(), e);
                 }
             }
             exhausted = true;
@@ -1029,8 +1212,32 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
 
         @Override
         public DataWriterFactory createBatchWriterFactory(PhysicalWriteInfo info) {
+            SparkConf conf = getSparkConfOrDefault();
+            if (resolveShardCount(conf) > 1) {
+                throw new UnsupportedOperationException(
+                        "Spark batch writes require a single shard until atomic cross-shard commit is supported");
+            }
+            boolean explicitlyLocal = conf.getBoolean("spark.rawwise.write.local", false);
+            String master = conf.get("spark.master", "");
+            boolean localProcess =
+                    master.matches("local(?:\\[.*\\])?")
+                            && "PROCESS"
+                                    .equalsIgnoreCase(
+                                            ConfigLoader.load(conf)
+                                                    .get(RawWiseOptions.STORAGE_DURABILITY_LEVEL));
+            if (serverTxnCoordinator != null || (!explicitlyLocal && !localProcess)) {
+                throw new UnsupportedOperationException(
+                        "Coordinated Spark batch writes require a staged write set");
+            }
             return new RawWiseDataWriterFactory(
-                    basePath, storeId, tableIdentifier, schema, tableMeta, 0, txnEngineConfig);
+                    basePath,
+                    storeId,
+                    tableIdentifier,
+                    schema,
+                    tableMeta,
+                    0,
+                    txnEngineConfig,
+                    !explicitlyLocal);
         }
 
         @Override
@@ -1116,7 +1323,8 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
             StructType schema,
             TableMeta tableMeta,
             int maxBatchRows,
-            TxnEngineConfig txnEngineConfig)
+            TxnEngineConfig txnEngineConfig,
+            boolean implicitLocal)
             implements DataWriterFactory {
 
         @Override
@@ -1128,6 +1336,10 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
                     tableIdentifier,
                     txnEngineConfig != null ? txnEngineConfig.getEngine() : "null");
             DynamicMmapStore store = DynamicMmapStore.getInstance(basePath, storeId);
+            if (implicitLocal && store.getWal() != null) {
+                throw new IllegalStateException(
+                        "Implicit local Spark writes require PROCESS storage");
+            }
             log.info(
                     "DataWriterFactory: DynamicMmapStore key={}, existingTableStores={}",
                     basePath + ":" + storeId,
@@ -1141,7 +1353,8 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
                     tableMeta,
                     schema,
                     maxBatchRows,
-                    txnEngineConfig);
+                    txnEngineConfig,
+                    implicitLocal);
         }
     }
 
@@ -1223,7 +1436,8 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
                 TableMeta tableMeta,
                 StructType sparkSchema,
                 int maxBatchRows,
-                TxnEngineConfig txnEngineConfig) {
+                TxnEngineConfig txnEngineConfig,
+                boolean implicitLocal) {
             this.store = store;
             this.basePath = basePath;
             this.storeId = storeId;
@@ -1246,7 +1460,7 @@ public final class RawWiseDataSource implements TableProvider, DataSourceRegiste
             TableStore ts = store.tableStore(this.tableIdentifier, pkFields, () -> schemaResolver);
             this.recordCodec = ts.getRecordCodec();
             SparkConf conf = getSparkConfOrDefault();
-            this.localWrite = conf.getBoolean("spark.rawwise.write.local", false);
+            this.localWrite = implicitLocal || conf.getBoolean("spark.rawwise.write.local", false);
             this.shardCount = resolveShardCount(conf);
             this.assumePartitionIsShard =
                     conf.getBoolean(

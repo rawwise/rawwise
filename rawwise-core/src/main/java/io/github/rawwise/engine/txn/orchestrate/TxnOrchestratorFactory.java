@@ -8,7 +8,6 @@ import io.github.rawwise.engine.txn.clock.LogicalClock;
 import io.github.rawwise.engine.txn.clock.MetastoreClockImpl;
 import io.github.rawwise.engine.txn.state.TxnContextHolder;
 import io.github.rawwise.engine.txn.store.VersionChainStore;
-import io.github.rawwise.engine.txn.wal.InMemoryTxnWALWriter;
 import io.github.rawwise.engine.txn.wal.NoOpTxnWALWriter;
 import io.github.rawwise.engine.txn.wal.ScanBackedTxnWALReader;
 import io.github.rawwise.engine.txn.wal.TxnWALReader;
@@ -274,41 +273,36 @@ public final class TxnOrchestratorFactory {
     }
 
     /**
-     * by {@link TxnEngineConfig.WalMode} choose WAL implementation(H-6).
+     * Select the WAL implementation explicitly configured by {@link TxnEngineConfig.WalMode}.
      *
      * <ul>
-     *   <li>{@code NONE} → {@link NoOpTxnWALWriter}: completely skip WAL write
-     *   <li>{@code LMDB_LOCAL} → {@link WalBackedTxnWALWriter}(if wal != null) or {@link
-     *       InMemoryTxnWALWriter}(fallback, only test scenario)
-     *   <li>{@code HDFS} → not yet implemented(fallback to LMDB_LOCAL behavior and alert)
+     *   <li>{@code NONE} → {@link NoOpTxnWALWriter}: no WAL writes or WAL recovery
+     *   <li>{@code LMDB_LOCAL} → {@link WalBackedTxnWALWriter}: requires a non-null WAL
+     *   <li>{@code HDFS} → unsupported, regardless of whether a WAL is supplied
      * </ul>
+     *
+     * @throws IllegalStateException if LMDB_LOCAL is selected without a WAL
+     * @throws UnsupportedOperationException if HDFS is selected
      */
     static TxnWALWriter selectWalWriter(TxnEngineConfig config, WAL wal) {
         TxnEngineConfig.WalMode mode = config.getWalMode();
         return switch (mode) {
             case NONE -> {
-                log.info(
-                        "WAL mode=NONE → NoOpTxnWALWriter (no persistence; relying on LMDB marker)");
+                log.info("WAL mode=NONE → NoOpTxnWALWriter (no WAL writes or WAL recovery)");
                 yield NoOpTxnWALWriter.INSTANCE;
             }
             case LMDB_LOCAL -> {
-                if (wal != null) {
-                    log.info("WAL mode=LMDB_LOCAL → WalBackedTxnWALWriter");
-                    yield new WalBackedTxnWALWriter(wal);
+                if (wal == null) {
+                    throw new IllegalStateException(
+                            "WAL mode=LMDB_LOCAL requires a WAL, but none was provided; "
+                                    + "explicitly select NONE only if no WAL writes and no WAL recovery are intended");
                 }
-                log.warn(
-                        "WAL mode=LMDB_LOCAL but no WAL provided → InMemoryTxnWALWriter (test-only fallback)");
-                yield new InMemoryTxnWALWriter();
+                log.info("WAL mode=LMDB_LOCAL → WalBackedTxnWALWriter");
+                yield new WalBackedTxnWALWriter(wal);
             }
-            case HDFS -> {
-                log.warn(
-                        "WAL mode=HDFS not yet implemented; "
-                                + "falling back to LMDB_LOCAL behavior");
-                if (wal != null) {
-                    yield new WalBackedTxnWALWriter(wal);
-                }
-                yield new InMemoryTxnWALWriter();
-            }
+            case HDFS ->
+                    throw new UnsupportedOperationException(
+                            "WAL mode=HDFS is not implemented; local or in-memory fallback is not supported");
         };
     }
 }

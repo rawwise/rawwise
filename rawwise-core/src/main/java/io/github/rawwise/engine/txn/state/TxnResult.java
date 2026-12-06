@@ -9,6 +9,7 @@ package io.github.rawwise.engine.txn.state;
 public sealed interface TxnResult
         permits TxnResult.CommitOk,
                 TxnResult.CommitConflict,
+                TxnResult.OutcomeUnknown,
                 TxnResult.AbortResult,
                 TxnResult.AlreadyCommitted {
 
@@ -25,6 +26,9 @@ public sealed interface TxnResult
      * @param reason conflictoriginalbecausedescription
      */
     record CommitConflict(String reason) implements TxnResult {}
+
+    /** The operation could not confirm a terminal result; do not replay the writes. */
+    record OutcomeUnknown(String reason) implements TxnResult {}
 
     /**
      * rollbackresult.
@@ -72,6 +76,7 @@ public sealed interface TxnResult
         return switch (this) {
             case CommitOk ok -> "";
             case CommitConflict c -> c.reason();
+            case OutcomeUnknown u -> u.reason();
             case AbortResult a -> a.reason();
             case AlreadyCommitted ac -> "already committed at " + ac.commitTs();
         };

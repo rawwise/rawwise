@@ -58,13 +58,14 @@ public class DefaultPublishStage implements PublishStage {
                 log.warn(
                         "PublishStage: txn={} TxnCommitRecord already exists (idempotent)",
                         ctx.txnId());
-                return PublishResult.ok(ctx.txnId());
             }
 
             // VersionTracker update — per-key via ShardVersionTracker
             if (tracker != null) {
                 for (TxnWALRecord.TxnWriteIntent intent : writeIntents) {
-                    tracker.setCommitTs(intent.keyBytes(), ctx.txnId(), ctx.txnId());
+                    if (tracker.getCommitTs(intent.keyBytes()) < ctx.txnId()) {
+                        tracker.setCommitTs(intent.keyBytes(), ctx.txnId(), ctx.txnId());
+                    }
                 }
                 log.debug(
                         "PublishStage: txn={} updated {} key versions via tracker",
@@ -253,13 +254,10 @@ public class DefaultPublishStage implements PublishStage {
                     table);
         }
 
-        log.warn(
-                "PublishStage: latestSnapshot CAS failed after {} retries for {}.{}.{}, "
-                        + "treating as idempotent (concurrent commit likely won)",
-                maxRetries,
-                catalog,
-                db,
-                table);
+        Optional<byte[]> latest = metastore.get(key);
+        if (latest.isPresent() && bytesToLong(latest.get()) >= snapshotId) return;
+        throw new IOException(
+                "latestSnapshot CAS incomplete for " + catalog + "." + db + "." + table);
     }
 
     private static byte[] longToBytes(long value) {

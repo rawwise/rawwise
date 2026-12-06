@@ -91,7 +91,12 @@ class ConcurrentTransactionTest {
 
         orchestrator =
                 TxnOrchestratorFactory.create(
-                        TxnEngineConfig.planA(), metastore, lmdbInstance, CATALOG, DATABASE, TABLE);
+                        TxnEngineConfig.planAWithWalMode(TxnEngineConfig.WalMode.NONE),
+                        metastore,
+                        lmdbInstance,
+                        CATALOG,
+                        DATABASE,
+                        TABLE);
     }
 
     @AfterEach

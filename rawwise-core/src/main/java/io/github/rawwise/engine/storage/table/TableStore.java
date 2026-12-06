@@ -487,6 +487,15 @@ public class TableStore implements TableStorage {
     }
 
     private static final int MAX_PENDING_INSTANCES_WARN = 1000;
+    private static final String BATCH_SHARD_PREFIX = "batch-shard-";
+
+    public static boolean isBatchShardInstance(String instanceId) {
+        return instanceId.startsWith(BATCH_SHARD_PREFIX);
+    }
+
+    public static String batchShardInstanceId(String identityDigest) {
+        return BATCH_SHARD_PREFIX + identityDigest;
+    }
 
     public LmdbInstance addPendingInstance(LmdbInstance instance) {
         pendingInstances.put(instance.instanceId(), instance);
@@ -509,6 +518,9 @@ public class TableStore implements TableStorage {
     public void commitPendingInstances(List<String> instanceIds, long txnId, long commitTs) {
         List<LmdbInstance> existing = new ArrayList<>();
         for (String instanceId : instanceIds) {
+            if (isBatchShardInstance(instanceId)) {
+                throw new IllegalArgumentException("Batch shard requires a global decision");
+            }
             LmdbInstance instance = pendingInstances.get(instanceId);
             if (instance != null) {
                 existing.add(instance);
@@ -539,6 +551,7 @@ public class TableStore implements TableStorage {
      * commit.
      */
     public void freezeInstance(String instanceId) {
+        if (isBatchShardInstance(instanceId)) return;
         LmdbInstance instance = pendingInstances.remove(instanceId);
         if (instance == null) {
             return;
@@ -550,6 +563,7 @@ public class TableStore implements TableStorage {
     }
 
     public void rollbackPendingInstance(String instanceId) {
+        if (isBatchShardInstance(instanceId)) return;
         LmdbInstance instance = pendingInstances.remove(instanceId);
         if (instance != null) {
             blockCatalog.updateVisibility(instanceId, DataBlock.Visibility.DELETED);
@@ -565,6 +579,7 @@ public class TableStore implements TableStorage {
     }
 
     public void recoverCommittedInstance(String instanceId) {
+        if (isBatchShardInstance(instanceId)) return;
         LmdbInstance instance = pendingInstances.remove(instanceId);
         if (instance == null) {
             instance = readOnlyInstances.get(instanceId);
@@ -653,6 +668,127 @@ public class TableStore implements TableStorage {
      * @param key the key to look up (already encoded by KeyCodec)
      * @return raw byte[] value, or null if not found
      */
+    public byte[] getRawValue(byte[] key, BatchReadView view) {
+        for (HotDataBlock block : view.forTable(this)) {
+            byte[] value = requireBatchShard(block.blockId()).get(key);
+            if (value != null) return value;
+        }
+        return getRawValue(key);
+    }
+
+    public LmdbInstance requireBatchShard(String instanceId) {
+        if (io.github.rawwise.engine.storage.DynamicMmapStoreLmdbOps.queryShard(this, instanceId)
+                == null) {
+            throw new IllegalStateException("Committed batch shard is unavailable: " + instanceId);
+        }
+        return getPendingInstance(instanceId);
+    }
+
+    public List<DataBlock> currentDataBlocks(BatchReadView view) {
+        List<DataBlock> blocks = new ArrayList<>(view.forTable(this));
+        currentDataBlocks().stream()
+                .filter(block -> !isBatchShardInstance(block.blockId()))
+                .forEach(blocks::add);
+        return List.copyOf(blocks);
+    }
+
+    public static final class BatchReadView {
+        private final String tableId;
+        private final Map<TableStore, List<HotDataBlock>> blocks;
+
+        private BatchReadView(String tableId, Map<TableStore, List<HotDataBlock>> blocks) {
+            this.tableId = tableId;
+            this.blocks = Map.copyOf(blocks);
+        }
+
+        public static BatchReadView capture(
+                String tableId,
+                io.github.rawwise.engine.txn.ingest.GlobalCommitMarkerStore decisions,
+                Map<String, TableStore> owners)
+                throws IOException {
+            var parts = tableId.split("\\.", -1);
+            if (parts.length != 3)
+                throw new IllegalArgumentException("Expected a qualified table ID");
+            Map<TableStore, List<HotDataBlock>> resolved = new java.util.HashMap<>();
+            var markers =
+                    decisions.loadByTable(parts[0], parts[1], parts[2]).stream()
+                            .filter(
+                                    io.github.rawwise.engine.txn.ingest.GlobalCommitMarker
+                                            ::isCommitted)
+                            .sorted(
+                                    java.util.Comparator.comparingLong(
+                                                    io.github.rawwise.engine.txn.ingest
+                                                                    .GlobalCommitMarker
+                                                            ::commitTs)
+                                            .reversed())
+                            .toList();
+            for (var marker : markers) {
+                if (marker.shards().stream()
+                        .noneMatch(
+                                shard ->
+                                        shard.status()
+                                                        == io.github.rawwise.engine.txn.ingest
+                                                                .ShardStatus.DATA_DURABLE
+                                                || shard.dataRefs().stream()
+                                                        .anyMatch(
+                                                                TableStore::isBatchShardInstance)))
+                    continue;
+                if (!tableId.equals(marker.tableId())) {
+                    throw new IllegalStateException(
+                            "Committed batch marker belongs to another table: " + marker.batchId());
+                }
+                var shardIds = new java.util.HashSet<Integer>();
+                for (var shard : marker.shards()) {
+                    if (!shardIds.add(shard.shardId()) || shard.dataRefs().size() != 1) {
+                        throw new IllegalStateException(
+                                "Invalid committed shard list: " + marker.batchId());
+                    }
+                    var table = owners.get(shard.taskAttemptId());
+                    if (table == null || !tableId.equals(table.getTableIdentifier())) {
+                        throw new IllegalStateException(
+                                "Committed shard owner is unavailable: " + shard.taskAttemptId());
+                    }
+                    var instanceId = shard.dataRefs().getFirst();
+                    var instance = table.requireBatchShard(instanceId);
+                    var receipt =
+                            io.github.rawwise.txn.BatchShardStage.parseFrom(
+                                    instance.batchShardReceipt());
+                    var identity = receipt.getShard();
+                    if (!tableId.equals(identity.getTableId())
+                            || !marker.batchId().equals(identity.getBatchId())
+                            || identity.getShardId() != shard.shardId()
+                            || !Long.toString(identity.getRoutingEpoch())
+                                    .equals(shard.preparedTxnId())
+                            || !instanceId.equals(receipt.getInstanceId())
+                            || !shard.dataDigest()
+                                    .equals(
+                                            java.util.HexFormat.of()
+                                                    .formatHex(
+                                                            receipt.getWriteSetDigest()
+                                                                    .toByteArray()))) {
+                        throw new IllegalStateException(
+                                "Committed shard receipt mismatch: " + instanceId);
+                    }
+                    resolved.computeIfAbsent(table, ignored -> new ArrayList<>())
+                            .add(table.toHotDataBlock(instance, DataBlock.Visibility.ACTIVE));
+                }
+            }
+            resolved.replaceAll((table, list) -> List.copyOf(list));
+            return new BatchReadView(tableId, resolved);
+        }
+
+        public Map<TableStore, List<HotDataBlock>> committedBlocks() {
+            return blocks;
+        }
+
+        private List<HotDataBlock> forTable(TableStore table) {
+            if (!tableId.equals(table.getTableIdentifier())) {
+                throw new IllegalArgumentException("Read view belongs to a different table");
+            }
+            return blocks.getOrDefault(table, List.of());
+        }
+    }
+
     public byte[] getRawValue(byte[] key) {
         for (LmdbInstance instance : writableInstances.values()) {
             byte[] value = instance.get(key);
@@ -663,6 +799,7 @@ public class TableStore implements TableStorage {
             if (value != null) return value;
         }
         for (LmdbInstance instance : pendingInstances.values()) {
+            if (isBatchShardInstance(instance.instanceId())) continue;
             byte[] value = instance.get(key);
             if (value != null) return value;
         }
@@ -748,7 +885,10 @@ public class TableStore implements TableStorage {
     }
 
     public void close() {
-        getAllInstancesDescending()
+        Stream.concat(
+                        getAllInstancesDescending().stream(),
+                        pendingInstances.values().stream()
+                                .filter(instance -> isBatchShardInstance(instance.instanceId())))
                 .forEach(
                         instance -> {
                             try {

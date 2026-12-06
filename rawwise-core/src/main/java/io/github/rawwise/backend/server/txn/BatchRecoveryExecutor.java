@@ -54,7 +54,7 @@ public class BatchRecoveryExecutor {
                     "BatchRecoveryExecutor: failed to list incomplete batches: {}",
                     e.getMessage(),
                     e);
-            return new RecoverySummary(0, 0, 0);
+            return new RecoverySummary(0, 1, 0);
         }
 
         if (incompleteBatches.isEmpty()) {

@@ -82,7 +82,13 @@ public class LmdbDataBlockReader extends AbstractReader implements DataBlockRead
                         throw e;
                     }
                 }
-                continue;
+                if (decodeResult instanceof RecordDecoder.DecodeResult.Tombstone) {
+                    return Find.Result.notFound();
+                }
+                if (TableStore.isBatchShardInstance(instance.instanceId())) {
+                    throw new IOException(
+                            "Cannot decode committed batch shard " + instance.instanceId());
+                }
             }
         }
         return Find.Result.notFound();
@@ -104,7 +110,7 @@ public class LmdbDataBlockReader extends AbstractReader implements DataBlockRead
                     byte[] raw = pair.getRight();
                     ByteBuffer keyBuf = ByteBuffer.wrap(key).asReadOnlyBuffer();
                     if (!latestEntries.containsKey(keyBuf)) {
-                        latestEntries.put(keyBuf, new ScanEntry(key, raw));
+                        latestEntries.put(keyBuf, new ScanEntry(key, raw, instance.instanceId()));
                     }
                 }
             }
@@ -126,6 +132,12 @@ public class LmdbDataBlockReader extends AbstractReader implements DataBlockRead
                         RecordDecoder.decodeNullableWrapped(entry.rawValue, recordCodec, resolver);
             }
             if (!(decodeResult instanceof RecordDecoder.DecodeResult.Found f)) {
+                if (decodeResult instanceof RecordDecoder.DecodeResult.NotFound
+                        && TableStore.isBatchShardInstance(entry.instanceId)) {
+                    Records.evictAll(rows);
+                    throw new IOException(
+                            "Cannot decode committed batch shard " + entry.instanceId);
+                }
                 continue;
             }
             Record record = f.record();
@@ -166,7 +178,7 @@ public class LmdbDataBlockReader extends AbstractReader implements DataBlockRead
                 QueryCapability.PARTITION_PRUNING);
     }
 
-    private record ScanEntry(byte[] key, byte[] rawValue) {}
+    private record ScanEntry(byte[] key, byte[] rawValue, String instanceId) {}
 
     private List<LmdbInstance> resolveInstances(List<DataBlock> plannedBlocks) {
         return resolveInstances(plannedBlocks, null);
@@ -180,6 +192,7 @@ public class LmdbDataBlockReader extends AbstractReader implements DataBlockRead
             return filterByKeyRange(tableStore.getAllInstancesDescending(), keyRange);
         }
         List<LmdbInstance> instances = new ArrayList<>();
+        List<LmdbInstance> committedShards = new ArrayList<>();
         for (DataBlock block : plannedBlocks) {
             if (!supports(block)) {
                 continue;
@@ -192,13 +205,16 @@ public class LmdbDataBlockReader extends AbstractReader implements DataBlockRead
                     && !block.keyRange().overlaps(keyRange)) {
                 continue;
             }
-            LmdbInstance instance = tableStore.getInstance(block.blockId());
-            if (instance != null) {
-                instances.add(instance);
+            if (TableStore.isBatchShardInstance(block.blockId())) {
+                committedShards.add(tableStore.requireBatchShard(block.blockId()));
+            } else {
+                LmdbInstance instance = tableStore.getInstance(block.blockId());
+                if (instance != null) instances.add(instance);
             }
         }
         instances.sort(Comparator.comparing(LmdbInstance::instanceId).reversed());
-        return instances;
+        committedShards.addAll(instances);
+        return committedShards;
     }
 
     List<LmdbInstance> resolveInstancesWithRangeIndex(byte[] encodedKey) {

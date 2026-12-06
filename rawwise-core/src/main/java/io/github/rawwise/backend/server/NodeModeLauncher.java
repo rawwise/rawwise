@@ -254,7 +254,7 @@ public final class NodeModeLauncher {
         OccConfig occConfig = new OccConfig(perKeyOcc);
         TxnOrchestrator orchestrator =
                 TxnOrchestratorFactory.create(
-                        new TxnEngineConfig(TxnEngineConfig.Engine.PLAN_A),
+                        TxnEngineConfig.forExecutorPlanA(wal != null),
                         metastore,
                         lmdbInstance,
                         "rawwise",

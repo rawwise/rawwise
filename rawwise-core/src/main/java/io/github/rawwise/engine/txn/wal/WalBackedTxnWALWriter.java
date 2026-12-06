@@ -18,6 +18,77 @@ public class WalBackedTxnWALWriter implements TxnWALWriter {
 
     public WalBackedTxnWALWriter(WAL wal) {
         this.wal = wal;
+        try {
+            List<io.github.rawwise.backend.wal.TxnWALRecord> decoded = new ArrayList<>();
+            for (WALRecord entry : wal.readDurableRecords()) {
+                if (WALRecord.BATCH_SHARD_STAGE.equals(entry.marker())) continue;
+                byte[] value = entry.value();
+                if (value == null || value.length == 0) continue;
+                int type = value[0] & 0x7f;
+                if (type < 3 || type > 7) continue;
+                decoded.add(TxnWALRecordCodec.decode(value));
+            }
+            java.util.Map<Long, TxnWALRecord.TxnBeginRecord> begins = new java.util.HashMap<>();
+            for (var entry : decoded) {
+                if (entry.type() == io.github.rawwise.backend.wal.TxnWALRecord.Type.TXN_BEGIN) {
+                    begins.put(
+                            entry.txnId(),
+                            new TxnWALRecord.TxnBeginRecord(
+                                    entry.txnId(),
+                                    entry.beginTs(),
+                                    io.github.rawwise.engine.txn.IsolationLevel.valueOf(
+                                            entry.isolationLevel()),
+                                    new java.util.LinkedHashSet<>(entry.tableIds()),
+                                    0));
+                }
+            }
+            for (var entry : decoded) {
+                var begin = begins.get(entry.txnId());
+                switch (entry.type()) {
+                    case TXN_BEGIN -> records.add(begin);
+                    case TXN_DATA ->
+                            records.add(
+                                    new TxnWALRecord.TxnWriteIntent(
+                                            entry.txnId(),
+                                            begin == null
+                                                    ? java.util.Set.of(entry.tableId())
+                                                    : begin.tableIds(),
+                                            entry.tableId(),
+                                            0,
+                                            begin == null ? 0 : begin.readSnapshotTs(),
+                                            begin == null
+                                                    ? io.github.rawwise.engine.txn.IsolationLevel
+                                                            .READ_COMMITTED
+                                                    : begin.isolationLevel(),
+                                            0,
+                                            entry.key(),
+                                            entry.value(),
+                                            TxnWALRecord.WriteType.valueOf(entry.writeType()),
+                                            0,
+                                            0,
+                                            0));
+                    case TXN_PREPARED ->
+                            records.add(
+                                    new TxnWALRecord.TxnPrepareAndDurable(
+                                            entry.txnId(),
+                                            new byte[0],
+                                            java.util.List.of(),
+                                            new byte[0],
+                                            entry.commitTs(),
+                                            java.util.List.of()));
+                    case TXN_COMMIT ->
+                            records.add(
+                                    new TxnWALRecord.TxnCommitted(
+                                            entry.txnId(), entry.commitTs(), new byte[0]));
+                    case TXN_ABORT ->
+                            records.add(
+                                    new TxnWALRecord.TxnAbort(entry.txnId(), "durable-abort", 0));
+                    default -> {}
+                }
+            }
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("Cannot read durable transaction WAL", e);
+        }
     }
 
     @Override
@@ -99,7 +170,7 @@ public class WalBackedTxnWALWriter implements TxnWALWriter {
         String tableId = resolveTableId();
         io.github.rawwise.backend.wal.TxnWALRecord backendRecord =
                 io.github.rawwise.backend.wal.TxnWALRecord.abort(record.txnId(), tableId);
-        appendWALRecord(backendRecord, false);
+        appendWALRecord(backendRecord, true);
         records.add(record);
         log.debug("WAL TXN_ABORT: txnId={} reason={}", record.txnId(), record.reason());
     }

@@ -46,6 +46,11 @@ public interface DurableStage {
     /**
      * executedatapersistence.
      *
+     * <p>A non-empty write set requires a writable target and a non-null batch result with SUCCESS
+     * status and exactly the submitted key count. Otherwise throws IllegalStateException with
+     * transaction, table, status, and count details. An empty write set is a no-op with count zero
+     * and no commit marker.
+     *
      * @param ctx transaction context
      * @param writeIntents writeintentlist
      * @param lmdbInstance LMDB instance
@@ -67,21 +72,16 @@ public interface DurableStage {
      * LMDB instance, andineach LMDB aboveindependentcall batchPutWithMarker — eachtableall get self
      * commit marker.
      *
-     * <h3>atomicityargument</h3>
+     * <p>All target instances are resolved and checked for writability before WAL or LMDB writes. A
+     * non-empty batch succeeds only when batchPutWithMarker returns a non-null result with SUCCESS
+     * status and exactly the submitted key count. Invalid targets or batch results throw
+     * IllegalStateException with transaction, table, status, and count details. An empty write set
+     * is a no-op with zero persisted keys and no commit marker.
      *
-     * <p>multipletable commit atomicity <b>not</b> dependent"all LMDB marker
-     * whileexist".atomicityby {@code PublishStage} writeto Metastore {@code TxnCommitRecord}(CAS
-     * NotExists) uniquedecide — thisiscross-nodeglobalvisible"decisionpoint".LMDB marker
-     * onlyasasthistabledatapersistencelocal hint.
-     *
-     * <h3>recoverysemantics</h3>
-     *
-     * <ul>
-     *   <li>if Metastore TxnCommitRecord exist → transactionalready committed →
-     *       recoverywheninmissing marker table replay(idempotent)
-     *   <li>if Metastore TxnCommitRecord does not exist → transactionnot committed →
-     *       recoverywheninall alreadywrite marker tableabove tombstone(rollback)
-     * </ul>
+     * <p>Each table's data and marker are atomic only within that table's LMDB transaction. A
+     * runtime failure on a later table can leave earlier tables written. This stage does not
+     * restore overwritten values or provide a global commit protocol; callers remain responsible
+     * for failure handling and recovery.
      *
      * @param ctx transaction context
      * @param writeIntents alltable WriteIntent(group by primaryTableId)

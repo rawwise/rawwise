@@ -3,6 +3,9 @@ package io.github.rawwise.e2e;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -741,6 +744,77 @@ class UpdateDeleteFastPathE2ETest {
         // ofreadable (because FastPath SELECT pathand Spark write path instance isolation);
         // verifymultirow INSERT
         // ofexecute state(not yetgo through FastPath singlerow path).
+    }
+
+    @Test
+    void unsupportedCoordinatedSparkBatchFailsBeforePublishingRows() throws Exception {
+        String table = uniqueTable();
+        executeQuery(
+                "CREATE TABLE "
+                        + table
+                        + " (id INT, name STRING)"
+                        + " USING rawwise TBLPROPERTIES ('primary-key'='id')",
+                "DDL");
+        assertThat(executeQuery("INSERT INTO " + table + " VALUES (1, 'original')").state)
+                .isEqualTo("SUCCEEDED");
+        var holder = RawWiseDataSource.ServerTxnCoordinatorHolder.getCoordinator();
+        var coordinator = mock(io.github.rawwise.backend.server.txn.ServerTxnCoordinator.class);
+        when(coordinator.commitBatch(anyString()))
+                .thenReturn(
+                        new io.github.rawwise.engine.txn.state.TxnResult.CommitConflict(
+                                "missing staged write set"));
+        RawWiseDataSource.ServerTxnCoordinatorHolder.setCoordinator(coordinator);
+        try {
+            var write = executeQuery("INSERT INTO " + table + " VALUES (1, 'changed'), (2, 'new')");
+            var scan = executeQuery("SELECT id, name FROM " + table);
+            var point = executeQuery("SELECT name FROM " + table + " WHERE id = 1");
+            org.assertj.core.api.SoftAssertions.assertSoftly(
+                    softly -> {
+                        softly.assertThat(write.state).isEqualTo("FAILED");
+                        softly.assertThat(scan.rowCount).isEqualTo(1);
+                        softly.assertThat(String.valueOf(scan.rows))
+                                .contains("original")
+                                .doesNotContain("changed", "new");
+                        softly.assertThat(point.rowCount).isEqualTo(1);
+                        softly.assertThat(String.valueOf(point.rows)).contains("original");
+                    });
+        } finally {
+            RawWiseDataSource.ServerTxnCoordinatorHolder.setCoordinator(holder);
+        }
+    }
+
+    @Test
+    void multiShardSparkBatchFailsBeforePublishingRows() throws Exception {
+        String table = uniqueTable();
+        executeQuery(
+                "CREATE TABLE "
+                        + table
+                        + " (id INT, name STRING)"
+                        + " USING rawwise TBLPROPERTIES ('primary-key'='id')",
+                "DDL");
+        assertThat(executeQuery("INSERT INTO " + table + " VALUES (1, 'original')").state)
+                .isEqualTo("SUCCEEDED");
+        var conf = org.apache.spark.SparkEnv.get().conf();
+        var key = io.github.rawwise.governance.config.RawWiseOptions.ROUTING_SHARD_COUNT.key();
+        var previous = conf.getOption(key);
+        conf.set(key, "2");
+        try {
+            var write = executeQuery("INSERT INTO " + table + " VALUES (1, 'changed'), (2, 'new')");
+            var scan = executeQuery("SELECT id, name FROM " + table);
+            var point = executeQuery("SELECT name FROM " + table + " WHERE id = 1");
+            org.assertj.core.api.SoftAssertions.assertSoftly(
+                    softly -> {
+                        softly.assertThat(write.state).isEqualTo("FAILED");
+                        softly.assertThat(scan.rowCount).isEqualTo(1);
+                        softly.assertThat(String.valueOf(scan.rows))
+                                .contains("original")
+                                .doesNotContain("changed", "new");
+                        softly.assertThat(String.valueOf(point.rows)).contains("original");
+                    });
+        } finally {
+            if (previous.isDefined()) conf.set(key, previous.get());
+            else conf.remove(key);
+        }
     }
 
     @Test

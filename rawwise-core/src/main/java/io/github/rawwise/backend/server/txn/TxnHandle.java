@@ -9,7 +9,17 @@ public record TxnHandle(
         IsolationLevel isolationLevel,
         Set<String> tableIds,
         Map<String, String> nodeAssignments,
-        long createdAtMs) {
+        long createdAtMs,
+        String recoveryId) {
+
+    public TxnHandle(
+            long txnId,
+            IsolationLevel isolationLevel,
+            Set<String> tableIds,
+            Map<String, String> nodeAssignments,
+            long createdAtMs) {
+        this(txnId, isolationLevel, tableIds, nodeAssignments, createdAtMs, "");
+    }
 
     public TxnHandle {
         if (txnId <= 0) {

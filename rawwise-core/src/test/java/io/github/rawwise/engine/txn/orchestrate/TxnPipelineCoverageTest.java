@@ -4,8 +4,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
 
+import io.github.rawwise.backend.wal.WAL;
 import io.github.rawwise.engine.storage.LmdbInstance;
+import io.github.rawwise.engine.storage.mvcc.LmdbVersionChainStore;
 import io.github.rawwise.engine.txn.IsolationLevel;
 import io.github.rawwise.engine.txn.RecordHeaderProbe;
 import io.github.rawwise.engine.txn.ShardVersionTracker;
@@ -123,7 +126,7 @@ class TxnPipelineCoverageTest {
 
             TxnOrchestrator orch =
                     TxnOrchestratorFactory.create(
-                            TxnEngineConfig.planA(),
+                            TxnEngineConfig.planAWithWalMode(TxnEngineConfig.WalMode.NONE),
                             metastore,
                             lmdbInstance,
                             CATALOG,
@@ -171,6 +174,9 @@ class TxnPipelineCoverageTest {
                     .isInstanceOf(TxnResult.CommitConflict.class);
             assertThat(((TxnResult.CommitConflict) t1Result).reason())
                     .contains("Read-write conflict");
+            assertThat(orchestrator.commit(t1Ctx).isSuccess())
+                    .as("A drained OCC conflict must never become a read-only commit")
+                    .isFalse();
         }
 
         @Test
@@ -246,6 +252,28 @@ class TxnPipelineCoverageTest {
         }
 
         @Test
+        void interruptedAbortCanFinishWithoutRepeatingStateTransition() {
+            var failingWal = org.mockito.Mockito.spy(new InMemoryTxnWALWriter());
+            orchestrator.close();
+            orchestrator =
+                    buildMinimalOrchestrator(
+                            metastore,
+                            lmdbInstance,
+                            failingWal,
+                            CATALOG,
+                            DATABASE,
+                            org.mockito.Mockito.mock(PublishStage.class));
+            TxnContext ctx = orchestrator.begin(Set.of(TABLE), IsolationLevel.READ_COMMITTED);
+            org.mockito.Mockito.doThrow(new IllegalStateException("abort WAL unavailable"))
+                    .doCallRealMethod()
+                    .when(failingWal)
+                    .writeAbort(any());
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> orchestrator.abort(ctx))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(orchestrator.abort(ctx)).isInstanceOf(TxnResult.AbortResult.class);
+        }
+
+        @Test
         @DisplayName(
                 "DurableStage throws -> commit returns CommitConflict, WAL ABORT written, txn cleaned up")
         void testCommitExceptionWritesWalAbortAndCleansUp() {
@@ -256,8 +284,8 @@ class TxnPipelineCoverageTest {
 
             TxnResult result = orchestrator.commit(ctx);
 
-            assertThat(result).isInstanceOf(TxnResult.CommitConflict.class);
-            assertThat(((TxnResult.CommitConflict) result).reason()).contains("commit failed");
+            assertThat(result.isConflict()).isFalse();
+            assertThat(result.message()).contains("commit failed");
 
             assertThat(walWriter.scan()).anyMatch(r -> r instanceof TxnWALRecord.TxnAbort);
             assertThat(orchestrator.activeTxnCount()).isZero();
@@ -370,9 +398,8 @@ class TxnPipelineCoverageTest {
 
             TxnResult result = orchestrator.commit(ctx);
 
-            assertThat(result).isInstanceOf(TxnResult.CommitConflict.class);
-            assertThat(((TxnResult.CommitConflict) result).reason())
-                    .contains("PublishStage failed");
+            assertThat(result.isConflict()).isFalse();
+            assertThat(result.message()).contains("PublishStage failed");
 
             assertThat(walWriter.scan()).anyMatch(r -> r instanceof TxnWALRecord.TxnAbort);
             assertThat(orchestrator.activeTxnCount()).isZero();
@@ -416,7 +443,7 @@ class TxnPipelineCoverageTest {
 
             TxnOrchestrator orch =
                     TxnOrchestratorFactory.create(
-                            TxnEngineConfig.planA(),
+                            TxnEngineConfig.planAWithWalMode(TxnEngineConfig.WalMode.NONE),
                             metastore,
                             lmdbInstance,
                             CATALOG,
@@ -446,9 +473,8 @@ class TxnPipelineCoverageTest {
 
             TxnResult result = orchestrator.abort(ctx);
 
-            assertThat(result).isInstanceOf(TxnResult.CommitConflict.class);
-            assertThat(((TxnResult.CommitConflict) result).reason())
-                    .contains("durable with active marker");
+            assertThat(result.isConflict()).isFalse();
+            assertThat(result.message()).contains("durable with active marker");
             assertThat(ctx.currentState()).isEqualTo(TxnState.DATA_DURABLE);
         }
 
@@ -545,6 +571,280 @@ class TxnPipelineCoverageTest {
             orch.setWalReader(new ScanBackedTxnWALReader(walWriter));
             orch.setTracker(tracker);
             return orch;
+        }
+
+        @Test
+        void repeatedVersionReplayMustNotEvictDistinctHistory() {
+            byte[] key = bytes("replay-history");
+            VersionChainStore memory = new VersionChainStore();
+            try (LmdbVersionChainStore disk = new LmdbVersionChainStore(lmdbInstance)) {
+                memory.put(TABLE, key, new VersionChainStore.VersionEntry(1, bytes("old"), 0));
+                assertThat(disk.put(TABLE, key, 1, bytes("old"))).isTrue();
+                for (int i = 0; i < 1001; i++) {
+                    memory.put(TABLE, key, new VersionChainStore.VersionEntry(2, bytes("new"), 0));
+                    assertThat(disk.put(TABLE, key, 2, bytes("new"))).isTrue();
+                }
+                assertThat(memory.getAtSnapshot(TABLE, key, 1)).isPresent();
+                assertThat(disk.getAtSnapshot(TABLE, key, 1)).isPresent();
+            }
+        }
+
+        @Test
+        void durableDecisionMustOverrideStaleAbortAndRestoreVersionChain() throws Exception {
+            TxnOrchestratorImpl original = createOrchestrator(new AtomicLongClock(0));
+            TxnContext ctx = original.begin(Set.of(TABLE), IsolationLevel.READ_COMMITTED);
+            byte[] key = bytes("decision-wins");
+            try {
+                original.recordWrite(ctx, TABLE, key, bytes("value"), 0);
+                assertThat(original.commit(ctx)).isInstanceOf(TxnResult.CommitOk.class);
+                walWriter.writeAbort(
+                        new TxnWALRecord.TxnAbort(ctx.txnId(), "legacy incorrect abort", 0));
+                TxnOrchestratorImpl restarted = createOrchestrator(new AtomicLongClock(0));
+                try {
+                    assertThat(restarted.recover(ctx.txnId()))
+                            .isEqualTo("recovered-committed:" + ctx.txnId());
+                    assertThat(restarted.pointReadAtSnapshot(TABLE, key, ctx.txnId()))
+                            .hasValueSatisfying(
+                                    value -> assertThat(value).isEqualTo(bytes("value")));
+                } finally {
+                    restarted.close();
+                }
+            } finally {
+                original.close();
+            }
+        }
+
+        @Test
+        void concurrentCommitMustNotDrainBufferTwiceOrAcknowledgeBeforeDurability()
+                throws Exception {
+            var entered = new java.util.concurrent.CountDownLatch(1);
+            var release = new java.util.concurrent.CountDownLatch(1);
+            DurableStage durable =
+                    (ctx, intents, lmdb, mode, wal) -> {
+                        entered.countDown();
+                        try {
+                            release.await();
+                        } catch (InterruptedException e) {
+                            throw new IllegalStateException(e);
+                        }
+                        return new DefaultDurableStage().execute(ctx, intents, lmdb, mode, wal);
+                    };
+            TxnOrchestratorImpl orch =
+                    new TxnOrchestratorImpl(
+                            new AtomicLongClock(0),
+                            metastore,
+                            lmdbInstance,
+                            new VersionChainStore(),
+                            walWriter,
+                            new ValidateStage(),
+                            new DefaultWriteStage(),
+                            durable,
+                            new DefaultPublishStage(),
+                            CATALOG,
+                            DATABASE);
+            TxnContext ctx = orch.begin(Set.of(TABLE), IsolationLevel.READ_COMMITTED);
+            orch.recordWrite(ctx, TABLE, bytes("concurrent"), bytes("value"), 0);
+            try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+                var first = workers.submit(() -> orch.commit(ctx));
+                try {
+                    assertThat(entered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                    var second = workers.submit(() -> orch.commit(ctx));
+                    try {
+                        org.junit.jupiter.api.Assertions.assertThrows(
+                                java.util.concurrent.TimeoutException.class,
+                                () -> second.get(100, java.util.concurrent.TimeUnit.MILLISECONDS));
+                    } finally {
+                        release.countDown();
+                    }
+                    assertThat(first.get(5, java.util.concurrent.TimeUnit.SECONDS))
+                            .isInstanceOf(TxnResult.CommitOk.class);
+                    assertThat(second.get(5, java.util.concurrent.TimeUnit.SECONDS))
+                            .isInstanceOf(TxnResult.AlreadyCommitted.class);
+                } finally {
+                    release.countDown();
+                }
+            } finally {
+                orch.close();
+            }
+        }
+
+        @Test
+        void lostRpcResponseMustAllowRetryWithRecreatedService() {
+            TxnOrchestratorImpl orch = createOrchestrator(new AtomicLongClock(0));
+            try {
+                var service =
+                        new io.github.rawwise.backend.executor.service.TxnCoordinatorGrpcService(
+                                orch);
+                var begun =
+                        new java.util.concurrent.atomic.AtomicReference<
+                                io.github.rawwise.txn.BeginTxnResponse>();
+                service.beginTxn(
+                        io.github.rawwise.txn.BeginTxnRequest.newBuilder()
+                                .addTableIds(TABLE)
+                                .setIsolationLevel("READ_COMMITTED")
+                                .build(),
+                        new io.grpc.stub.StreamObserver<io.github.rawwise.txn.BeginTxnResponse>() {
+                            public void onNext(io.github.rawwise.txn.BeginTxnResponse value) {
+                                begun.set(value);
+                            }
+
+                            public void onError(Throwable error) {
+                                throw new AssertionError(error);
+                            }
+
+                            public void onCompleted() {}
+                        });
+                long txnId = begun.get().getTxnId();
+                orch.recordWrite(
+                        service.getActiveContext(txnId),
+                        TABLE,
+                        bytes("rpc-key"),
+                        bytes("rpc-value"),
+                        0);
+                var request =
+                        io.github.rawwise.txn.CommitTxnRequest.newBuilder().setTxnId(txnId).build();
+                service.commitTxn(
+                        request,
+                        new io.grpc.stub.StreamObserver<io.github.rawwise.txn.CommitTxnResponse>() {
+                            public void onNext(io.github.rawwise.txn.CommitTxnResponse value) {
+                                throw new IllegalStateException("response lost");
+                            }
+
+                            public void onError(Throwable error) {}
+
+                            public void onCompleted() {}
+                        });
+                var retry =
+                        new java.util.concurrent.atomic.AtomicReference<
+                                io.github.rawwise.txn.CommitTxnResponse>();
+                var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+                var restarted = createOrchestrator(new AtomicLongClock(0));
+                try {
+                    new io.github.rawwise.backend.executor.service.TxnCoordinatorGrpcService(
+                                    restarted)
+                            .commitTxn(
+                                    request,
+                                    new io.grpc.stub.StreamObserver<
+                                            io.github.rawwise.txn.CommitTxnResponse>() {
+                                        public void onNext(
+                                                io.github.rawwise.txn.CommitTxnResponse value) {
+                                            retry.set(value);
+                                        }
+
+                                        public void onError(Throwable error) {
+                                            failure.set(error);
+                                        }
+
+                                        public void onCompleted() {}
+                                    });
+                    assertThat(failure.get()).isNull();
+                    assertThat(retry.get()).isNotNull();
+                    assertThat(retry.get().getSuccess()).isTrue();
+                    assertThat(retry.get().getCommitTs()).isEqualTo(txnId);
+                } finally {
+                    restarted.close();
+                }
+                assertThat(walWriter.scan()).noneMatch(r -> r instanceof TxnWALRecord.TxnAbort);
+            } finally {
+                orch.close();
+            }
+        }
+
+        @Test
+        void committedRecordMustPreventRollbackAfterPublishProjectionFailure() throws Exception {
+            DefaultPublishStage publish = new DefaultPublishStage();
+            ShardVersionTracker failingTracker = mock(ShardVersionTracker.class);
+            org.mockito.Mockito.doThrow(new IllegalStateException("injected tracker failure"))
+                    .when(failingTracker)
+                    .setCommitTs(
+                            any(byte[].class),
+                            org.mockito.ArgumentMatchers.anyLong(),
+                            org.mockito.ArgumentMatchers.anyLong());
+            publish.setTracker(failingTracker);
+            TxnOrchestratorImpl orch =
+                    buildMinimalOrchestrator(
+                            metastore, lmdbInstance, walWriter, CATALOG, DATABASE, publish);
+            TxnContext ctx = orch.begin(Set.of(TABLE), IsolationLevel.READ_COMMITTED);
+            byte[] key = bytes("post-record-key");
+            orch.recordWrite(ctx, TABLE, key, bytes("preserved-value"), 0);
+            try {
+                TxnResult outcome = orch.commit(ctx);
+                assertThat(outcome.message()).contains("completion requires retry");
+                assertThat(outcome.isConflict()).isFalse();
+                assertThat(
+                                metastore.get(
+                                        io.github.rawwise.engine.txn.record.TxnCommitRecord
+                                                .buildMetastoreKey(
+                                                        CATALOG, DATABASE, TABLE, ctx.txnId())))
+                        .isPresent();
+                assertThat(walWriter.scan()).noneMatch(r -> r instanceof TxnWALRecord.TxnAbort);
+                assertThat(lmdbInstance.get(key)).isNotNull();
+                byte[] recordKey =
+                        io.github.rawwise.engine.txn.record.TxnCommitRecord.buildMetastoreKey(
+                                CATALOG, DATABASE, TABLE, ctx.txnId());
+                var committedRecord = metastore.get(recordKey).orElseThrow();
+                assertThat(orch.abort(ctx)).isInstanceOf(TxnResult.AlreadyCommitted.class);
+                assertThat(metastore.get(recordKey)).contains(committedRecord);
+                assertThat(ctx.currentState()).isEqualTo(TxnState.COMMITTED);
+                TxnOrchestratorImpl restarted = createOrchestrator(new AtomicLongClock(0));
+                try {
+                    assertThat(restarted.recover(ctx.txnId()))
+                            .isEqualTo("already-committed:" + ctx.txnId());
+                    assertThat(tracker.getCommitTs(key)).isEqualTo(ctx.txnId());
+                    assertThat(restarted.pointReadAtSnapshot(TABLE, key, ctx.txnId()))
+                            .hasValueSatisfying(
+                                    value -> assertThat(value).isEqualTo(bytes("preserved-value")));
+                    assertThat(walWriter.scan()).noneMatch(r -> r instanceof TxnWALRecord.TxnAbort);
+                } finally {
+                    restarted.close();
+                }
+            } finally {
+                orch.close();
+            }
+        }
+
+        @Test
+        void committedRecordMustPreventRollbackAfterWalCompletionFailure() throws Exception {
+            InMemoryTxnWALWriter failingWal = org.mockito.Mockito.spy(walWriter);
+            org.mockito.Mockito.doAnswer(
+                            invocation -> {
+                                throw new IllegalStateException("injected completion failure");
+                            })
+                    .when(failingWal)
+                    .writeCommitted(any());
+            TxnOrchestratorImpl orch =
+                    buildMinimalOrchestrator(
+                            metastore,
+                            lmdbInstance,
+                            failingWal,
+                            CATALOG,
+                            DATABASE,
+                            new DefaultPublishStage());
+            TxnContext ctx = orch.begin(Set.of(TABLE), IsolationLevel.READ_COMMITTED);
+            byte[] key = bytes("post-record-wal-key");
+            orch.recordWrite(ctx, TABLE, key, bytes("preserved-value"), 0);
+            try {
+                TxnResult outcome = orch.commit(ctx);
+                assertThat(outcome.message()).contains("completion requires retry");
+                assertThat(outcome.isConflict()).isFalse();
+                assertThat(
+                                metastore.get(
+                                        io.github.rawwise.engine.txn.record.TxnCommitRecord
+                                                .buildMetastoreKey(
+                                                        CATALOG, DATABASE, TABLE, ctx.txnId())))
+                        .isPresent();
+                assertThat(failingWal.scan()).noneMatch(r -> r instanceof TxnWALRecord.TxnAbort);
+                assertThat(lmdbInstance.get(key)).isNotNull();
+                org.mockito.Mockito.doCallRealMethod().when(failingWal).writeCommitted(any());
+                assertThat(orch.commit(ctx)).isInstanceOf(TxnResult.AlreadyCommitted.class);
+                assertThat(ctx.currentState()).isEqualTo(TxnState.COMMITTED);
+                assertThat(orch.commit(ctx)).isInstanceOf(TxnResult.AlreadyCommitted.class);
+                assertThat(orch.pointReadAtSnapshot(TABLE, key, ctx.txnId()))
+                        .hasValueSatisfying(
+                                value -> assertThat(value).isEqualTo(bytes("preserved-value")));
+            } finally {
+                orch.close();
+            }
         }
 
         @Test
@@ -799,7 +1099,8 @@ class TxnPipelineCoverageTest {
                             lmdbInstance,
                             CATALOG,
                             DATABASE,
-                            TABLE);
+                            TABLE,
+                            mock(WAL.class));
             orchestrator = (TxnOrchestratorImpl) orch;
         }
 

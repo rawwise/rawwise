@@ -16,7 +16,18 @@ public final class WALRecordCodec {
     public static final byte RECORD_TYPE_FASTPATH_WRITE = 8;
     public static final byte RECORD_TYPE_FASTPATH_COMMIT = 9;
 
+    public static final byte RECORD_TYPE_BATCH_SHARD_STAGE = 10;
+
     private WALRecordCodec() {}
+
+    private static byte recordType(WALRecord entry) {
+        return switch (entry.marker() == null ? "DATA" : entry.marker()) {
+            case "SYNC_MARKER" -> RECORD_TYPE_SYNC_MARKER;
+            case "ABORT" -> RECORD_TYPE_TXN_ABORT;
+            case WALRecord.BATCH_SHARD_STAGE -> RECORD_TYPE_BATCH_SHARD_STAGE;
+            default -> RECORD_TYPE_DATA;
+        };
+    }
 
     public static byte[] encode(String tableId, byte[] key, byte[] value) {
         byte[] tableIdBytes = tableId.getBytes(StandardCharsets.UTF_8);
@@ -39,8 +50,7 @@ public final class WALRecordCodec {
     }
 
     public static byte[] serializeEnvelope(WALRecord entry) {
-        byte recordType =
-                "SYNC_MARKER".equals(entry.marker()) ? RECORD_TYPE_SYNC_MARKER : RECORD_TYPE_DATA;
+        byte recordType = recordType(entry);
         byte[] tableIdBytes =
                 entry.uniqTableIdentifier() != null
                         ? entry.uniqTableIdentifier().getBytes(StandardCharsets.UTF_8)
@@ -63,8 +73,7 @@ public final class WALRecordCodec {
     }
 
     public static byte[] serializeRecord(WALRecord entry) {
-        byte recordType =
-                "SYNC_MARKER".equals(entry.marker()) ? RECORD_TYPE_SYNC_MARKER : RECORD_TYPE_DATA;
+        byte recordType = recordType(entry);
         byte[] tableIdBytes =
                 entry.uniqTableIdentifier() != null
                         ? entry.uniqTableIdentifier().getBytes(StandardCharsets.UTF_8)
@@ -122,7 +131,13 @@ public final class WALRecordCodec {
         byte[] data = new byte[dataLength];
         buffer.get(data);
 
-        String marker = (recordType == RECORD_TYPE_SYNC_MARKER) ? "SYNC_MARKER" : "DATA";
+        String marker =
+                switch (recordType) {
+                    case RECORD_TYPE_SYNC_MARKER -> "SYNC_MARKER";
+                    case RECORD_TYPE_TXN_ABORT -> "ABORT";
+                    case RECORD_TYPE_BATCH_SHARD_STAGE -> WALRecord.BATCH_SHARD_STAGE;
+                    default -> "DATA";
+                };
 
         return new DefaultWALRecord(sequence, data, timestamp, commitId, tableId, marker);
     }

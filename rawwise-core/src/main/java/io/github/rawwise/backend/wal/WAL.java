@@ -21,8 +21,10 @@ public class WAL {
     protected Disruptor<WALEvent> disruptor;
     protected RingBuffer<WALEvent> ringBuffer;
     private final WALConfig config;
+    private final Configuration hadoopConfig;
     private final WALConsumer consumer;
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean closed = new AtomicBoolean(false);
     private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
     private final long appendTimeoutMs;
     private final boolean groupCommitEnabled;
@@ -37,6 +39,7 @@ public class WAL {
 
     public WAL(WALConfig config, String fileFormat, Configuration hadoopConfig) {
         this.config = config;
+        this.hadoopConfig = hadoopConfig;
         this.appendTimeoutMs = config.appendTimeoutMs();
         this.groupCommitEnabled = config.groupCommitEnabled();
         this.consumer = new WALConsumer(config, fileFormat, hadoopConfig);
@@ -73,10 +76,21 @@ public class WAL {
         return consumer;
     }
 
+    public java.util.List<WALRecord> readDurableRecords() throws java.io.IOException {
+        String path =
+                config.isHdfsEnabled()
+                        ? config.hdfsBasePath() + "/" + config.executorId()
+                        : config.logDir();
+        try (NwlWALReader reader = new NwlWALReader(path, hadoopConfig, true)) {
+            return reader.readAll();
+        }
+    }
+
     public void close() {
         rwLock.writeLock().lock();
         try {
-            if (running.compareAndSet(true, false)) {
+            if (closed.compareAndSet(false, true)) {
+                running.set(false);
                 if (disruptor != null) {
                     try {
                         disruptor.shutdown(10, TimeUnit.SECONDS);
@@ -85,6 +99,7 @@ public class WAL {
                         disruptor.halt();
                     }
                 }
+                consumer.onShutdown();
             }
         } finally {
             rwLock.writeLock().unlock();
@@ -92,6 +107,7 @@ public class WAL {
     }
 
     public long append(WALRecord data, boolean sync) {
+        long sequence;
         if (!rwLock.readLock().tryLock()) {
             throw new WALWriteException("WAL is shutting down");
         }
@@ -99,7 +115,7 @@ public class WAL {
             if (!isRunning()) {
                 throw new WALWriteException("WAL is not running, cannot append");
             }
-            long sequence = tryNextWithRetry();
+            sequence = tryNextWithRetry();
             try {
                 WALEvent event = ringBuffer.get(sequence);
                 event.set(data);
@@ -107,14 +123,13 @@ public class WAL {
                 ringBuffer.publish(sequence);
             }
 
-            if (sync) {
-                waitForSequence(sequence);
-            }
-
-            return sequence;
         } finally {
             rwLock.readLock().unlock();
         }
+        if (sync) {
+            waitForSequence(sequence);
+        }
+        return sequence;
     }
 
     public long appendWithGroupCommit(WALRecord data) {
@@ -188,56 +203,40 @@ public class WAL {
     }
 
     private void waitForSequence(long sequence) {
-        long startTime = System.currentTimeMillis();
-
-        while (consumer.getLastCommittedSequence() < sequence) {
-            if (System.currentTimeMillis() - startTime > appendTimeoutMs) {
-                throw new WALWriteException("Timeout waiting for sequence: " + sequence);
-            }
-
-            if (!running.get()) {
-                throw new WALWriteException("WAL stopped while waiting for sequence: " + sequence);
-            }
-
-            LockSupport.parkNanos(1_000_000L);
-        }
+        waitForForceSync(sequence);
     }
 
     private void waitForForceSync(long sequence) {
-        long startTime = System.currentTimeMillis();
-        long remainingMs = appendTimeoutMs;
-
-        consumer.getForceSyncLock().lock();
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(appendTimeoutMs);
+        boolean locked = false;
         try {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0
+                    || !(locked =
+                            consumer.getForceSyncLock().tryLock(remaining, TimeUnit.NANOSECONDS))) {
+                throw new WALWriteException(
+                        "Timeout waiting for forceSync of sequence: " + sequence);
+            }
             while (consumer.getLastForceSyncedSequence() < sequence) {
-                if (System.currentTimeMillis() - startTime > appendTimeoutMs) {
-                    throw new WALWriteException(
-                            "Timeout waiting for forceSync of sequence: " + sequence);
-                }
                 if (!running.get()) {
                     throw new WALWriteException(
                             "WAL stopped while waiting for forceSync of sequence: " + sequence);
                 }
-                try {
-                    remainingMs = appendTimeoutMs - (System.currentTimeMillis() - startTime);
-                    if (remainingMs <= 0) {
-                        throw new WALWriteException(
-                                "Timeout waiting for forceSync of sequence: " + sequence);
-                    }
-                    if (!consumer.getForceSyncCondition()
-                            .await(remainingMs, TimeUnit.MILLISECONDS)) {
-                        if (consumer.getLastForceSyncedSequence() >= sequence) {
-                            return;
-                        }
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
+                remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
                     throw new WALWriteException(
-                            "Interrupted while waiting for forceSync of sequence: " + sequence);
+                            "Timeout waiting for forceSync of sequence: " + sequence);
                 }
+                consumer.getForceSyncCondition().awaitNanos(remaining);
             }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new WALWriteException(
+                    "Interrupted while waiting for forceSync of sequence: " + sequence);
         } finally {
-            consumer.getForceSyncLock().unlock();
+            if (locked) {
+                consumer.getForceSyncLock().unlock();
+            }
         }
     }
 

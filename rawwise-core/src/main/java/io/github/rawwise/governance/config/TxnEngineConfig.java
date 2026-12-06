@@ -69,6 +69,27 @@ public class TxnEngineConfig implements java.io.Serializable {
         this.clockBatchSize = clockBatchSize;
     }
 
+    /** Select the executor transaction WAL from the store's actual durability configuration. */
+    public static TxnEngineConfig forExecutorPlanA(boolean storeHasWal) {
+        String configured = System.getProperty("rawwise.wal.mode");
+        WalMode mode =
+                configured == null || configured.isBlank()
+                        ? (storeHasWal ? WalMode.LMDB_LOCAL : WalMode.NONE)
+                        : WalMode.valueOf(
+                                configured
+                                        .strip()
+                                        .toUpperCase(java.util.Locale.ROOT)
+                                        .replace('-', '_'));
+        if (storeHasWal && mode == WalMode.NONE) {
+            throw new IllegalArgumentException("NODE durability requires a transaction WAL");
+        }
+        return new TxnEngineConfig(
+                Engine.PLAN_A,
+                fromTimeoutSystemProperty(),
+                mode,
+                fromClockBatchSizeSystemProperty());
+    }
+
     public static TxnEngineConfig planA() {
         return new TxnEngineConfig(Engine.PLAN_A);
     }

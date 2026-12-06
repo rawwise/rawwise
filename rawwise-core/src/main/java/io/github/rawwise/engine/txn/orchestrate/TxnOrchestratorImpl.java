@@ -23,8 +23,13 @@ import io.github.rawwise.engine.txn.wal.TxnWALReader;
 import io.github.rawwise.engine.txn.wal.TxnWALRecord;
 import io.github.rawwise.engine.txn.wal.TxnWALWriter;
 import io.github.rawwise.metastore.Metastore;
+import io.github.rawwise.metastore.Mutation;
+import io.github.rawwise.metastore.Precondition;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.*;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -87,9 +92,10 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
                     Long, ConcurrentHashMap<String, ConcurrentHashMap<ByteBuffer, Long>>>
             keyBaseVersions = new ConcurrentHashMap<>();
 
-    // batchidempotentindex: idempotencyKey → BatchIdempotencyRecord
-    private final ConcurrentHashMap<String, BatchIdempotencyRecord> batchIndex =
-            new ConcurrentHashMap<>();
+    private static final byte BATCH_RESERVED = 1;
+    private static final byte BATCH_COMMITTED = 2;
+    private static final byte BATCH_ABORTED = 3;
+    private static final int BATCH_DIGEST_LENGTH = 32;
 
     // cross-domain TXN-LU-002: txnId → (tableId → UpdateLog list)
     private final ConcurrentHashMap<Long, ConcurrentHashMap<String, List<UpdateLog>>>
@@ -264,16 +270,24 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
         }
     }
 
-    public void close() {
+    public void stopCleanup() {
         cleanupScheduler.shutdown();
         try {
             if (!cleanupScheduler.awaitTermination(5, TimeUnit.SECONDS)) {
                 cleanupScheduler.shutdownNow();
+                if (!cleanupScheduler.awaitTermination(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Transaction cleanup termination unconfirmed");
+                }
             }
         } catch (InterruptedException e) {
             cleanupScheduler.shutdownNow();
             Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while stopping transaction cleanup", e);
         }
+    }
+
+    public void close() {
+        stopCleanup();
         try {
             lmdbInstance.close();
         } catch (Exception e) {
@@ -324,13 +338,55 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
 
     @Override
     public TxnResult commit(TxnContext ctx) {
+        synchronized (ctx) {
+            return commitLocked(ctx);
+        }
+    }
+
+    private TxnResult commitLocked(TxnContext ctx) {
         long txnId = ctx.txnId();
         log.info("commit: {} -- starting 6-step pipeline", ctx.identity());
 
+        if (ctx.currentState() == TxnState.COMMITTED || ctx.currentState() == TxnState.ACKED) {
+            return new TxnResult.AlreadyCommitted(txnId);
+        }
         try {
+            if (hasCommitRecord(ctx.primaryTableId(), txnId)) {
+                List<TxnWALRecord.TxnWriteIntent> intents = writeIntentsIndex.get(txnId);
+                if (intents == null || intents.isEmpty()) {
+                    TxnResult result =
+                            retryCommit(txnId)
+                                    .orElseThrow(
+                                            () ->
+                                                    new IllegalStateException(
+                                                            "Missing commit completion evidence"));
+                    markContextCommitted(ctx);
+                    return result;
+                }
+                replayPublishStageOnRecovery(txnId, intents);
+                walWriter.writeCommitted(new TxnWALRecord.TxnCommitted(txnId, txnId, new byte[0]));
+                markContextCommitted(ctx);
+                cleanupTxn(txnId);
+                return new TxnResult.AlreadyCommitted(txnId);
+            }
+            if (activeTxnIndex.get(txnId) != ctx || ctx.currentState() != TxnState.ACTIVE) {
+                return new TxnResult.OutcomeUnknown(
+                        "Transaction cannot re-enter commit; outcome requires recovery: "
+                                + ctx.currentState());
+            }
             return doCommit(ctx, txnId);
         } catch (Exception e) {
             log.error("commit: {} unexpected error: {}", ctx.identity(), e.getMessage(), e);
+            // A failed decision lookup is indeterminate, not permission to undo durable data.
+            try {
+                if (hasCommitRecord(ctx.primaryTableId(), txnId)) {
+                    return new TxnResult.OutcomeUnknown(
+                            "Transaction " + txnId + " is committed; completion requires retry");
+                }
+            } catch (IllegalStateException decisionError) {
+                log.warn("commit: {} decision lookup failed", ctx.identity(), decisionError);
+                return new TxnResult.OutcomeUnknown(decisionError.getMessage());
+            }
             // B-2 fix: exception cleanup path must not swallow Exception.each step failure must
             // log.error
             // for diagnosis; but any step failure should not block subsequent cleanup(therefore
@@ -353,7 +409,7 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
                 log.error("commit: {} WAL writeAbort failed in error path", ctx.identity(), walEx);
             }
             cleanupTxn(txnId);
-            return new TxnResult.CommitConflict("commit failed: " + e.getMessage());
+            return new TxnResult.OutcomeUnknown("commit failed: " + e.getMessage());
         }
     }
 
@@ -366,6 +422,24 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
                 baseVersions.put(entry.getKey(), new HashMap<>(entry.getValue()));
             }
         }
+        long writtenTableCount =
+                ctx.tableIds().stream()
+                        .filter(tableId -> !ctx.writeBuffer().snapshotEntries(tableId).isEmpty())
+                        .count();
+        if (writtenTableCount > 1) {
+            walWriter.writeAbort(
+                    new TxnWALRecord.TxnAbort(
+                            txnId,
+                            "Cross-table writes require recoverable isolation; not supported",
+                            System.currentTimeMillis()));
+            ctx.transitionTo(TxnState.ABORTING);
+            ctx.writeBuffer().clear();
+            ctx.readCache().clear();
+            cleanupTxn(txnId);
+            ctx.transitionTo(TxnState.ABORTED);
+            return new TxnResult.AbortResult(
+                    txnId, "Cross-table writes require recoverable isolation; not supported");
+        }
         WriteStage.WriteResult writeResult =
                 writeStage.execute(ctx, TxnMode.DEFERRED, baseVersions);
         if (writeResult.intents().isEmpty()) {
@@ -375,6 +449,7 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
             // to mark transaction complete(required for crash recovery), but when walMode=NONE,
             // naturally skipped by NoOpTxnWALWriter.
             walWriter.writeCommitted(new TxnWALRecord.TxnCommitted(txnId, txnId, new byte[0]));
+            markContextCommitted(ctx);
             cleanupTxn(txnId);
             return new TxnResult.CommitOk(txnId);
         }
@@ -412,7 +487,10 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
                         durableStage.execute(
                                 ctx,
                                 writeResult.intents(),
-                                lmdbInstance,
+                                tableLmdbResolver == null
+                                        ? lmdbInstance
+                                        : tableLmdbResolver.apply(
+                                                writeResult.intents().getFirst().primaryTableId()),
                                 TxnMode.DEFERRED,
                                 walWriter);
             }
@@ -471,14 +549,7 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
                         "commit: {} PublishStage failed: {}",
                         ctx.identity(),
                         publishResult.errorMessage());
-                rollbackPendingInstances(txnId);
-                walWriter.writeAbort(
-                        new TxnWALRecord.TxnAbort(
-                                txnId,
-                                "publish-failed:" + publishResult.errorMessage(),
-                                System.currentTimeMillis()));
-                cleanupTxn(txnId);
-                return new TxnResult.CommitConflict(
+                throw new IllegalStateException(
                         "PublishStage failed: " + publishResult.errorMessage());
             }
         } finally {
@@ -512,11 +583,8 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
                                 txnId,
                                 intent.valueRef() != null ? intent.valueRef() : new byte[0]);
                 if (!ok) {
-                    log.error(
-                            "CRITICAL: Failed to persist version chain to LMDB for tableId={} commitTs={}. "
-                                    + "Main data is committed but MVCC version chain is missing.",
-                            intent.primaryTableId(),
-                            txnId);
+                    throw new IllegalStateException(
+                            "Version chain completion needs retry for " + txnId);
                 }
             }
             log.debug(
@@ -525,20 +593,8 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
                     writeResult.intents().size());
         }
 
-        // --- Commit UpdateLogs (cross-domain TXN-LU-002) ---
-        // Best-effort: main data already globally visible via PublishStage.
-        // UpdateLog commit failure should not block transaction completion, only log for subsequent
-        // recovery.
-        try {
-            commitUpdateLogsIfPresent(txnId);
-        } catch (RuntimeException e) {
-            log.error(
-                    "commit: {} UpdateLog commit failed after data published. "
-                            + "Main data is committed and visible. "
-                            + "UpdateLogs may require manual recovery.",
-                    ctx.identity(),
-                    e);
-        }
+        // Decision is irreversible, but completion failures must remain retryable.
+        commitUpdateLogsIfPresent(txnId);
 
         // --- WAL TXN_COMMITTED ---
         log.debug("commit: {} Step 5/6 WAL COMMITTED", ctx.identity());
@@ -554,7 +610,118 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
     }
 
     @Override
+    public Optional<TxnResult> retryCommit(long txnId) {
+        if (walReader == null) return Optional.empty();
+        var history = walReader.readByTxnId(txnId);
+        TxnWALRecord.TxnBeginRecord begin =
+                history.stream()
+                        .filter(r -> r instanceof TxnWALRecord.TxnBeginRecord)
+                        .map(r -> (TxnWALRecord.TxnBeginRecord) r)
+                        .findFirst()
+                        .orElse(null);
+        if (begin == null) return Optional.empty();
+        try {
+            Optional<byte[]> decision = Optional.empty();
+            for (String table : begin.tableIds()) {
+                decision =
+                        metastore.get(
+                                io.github.rawwise.engine.txn.record.TxnCommitRecord
+                                        .buildMetastoreKey(
+                                                catalogName, databaseName, table, txnId));
+                if (decision.isPresent()) break;
+            }
+            if (decision.isPresent()) {
+                var record =
+                        io.github.rawwise.engine.txn.record.TxnCommitRecord.fromJson(
+                                decision.get());
+                if (record.txnId() != txnId || !record.tableIds().equals(begin.tableIds())) {
+                    throw new IllegalStateException(
+                            "Commit decision identity mismatch for " + txnId);
+                }
+                List<TxnWALRecord.TxnWriteIntent> intents = new ArrayList<>();
+                for (Object entry : history) {
+                    if (entry instanceof TxnWALRecord.TxnWriteIntent intent) intents.add(intent);
+                }
+                if (intents.isEmpty()) {
+                    throw new IllegalStateException(
+                            "Committed transaction " + txnId + " needs WAL completion evidence");
+                }
+                replayPublishStageOnRecovery(txnId, intents);
+                walWriter.writeCommitted(new TxnWALRecord.TxnCommitted(txnId, txnId, new byte[0]));
+                clock.advanceToAtLeast(txnId);
+                cleanupTxn(txnId);
+                return Optional.of(new TxnResult.AlreadyCommitted(txnId));
+            }
+            if (walReader != null) {
+                boolean completed =
+                        history.stream().anyMatch(r -> r instanceof TxnWALRecord.TxnCommitted);
+                boolean wrote =
+                        history.stream().anyMatch(r -> r instanceof TxnWALRecord.TxnWriteIntent);
+                if (completed && !wrote) return Optional.of(new TxnResult.AlreadyCommitted(txnId));
+            }
+            return Optional.empty();
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot determine commit decision for " + txnId, e);
+        }
+    }
+
+    @Override
+    public Optional<TxnResult> retryAbort(long txnId) {
+        if (walReader == null) return Optional.empty();
+        var history = walReader.readByTxnId(txnId);
+        var begin =
+                history.stream()
+                        .filter(r -> r instanceof TxnWALRecord.TxnBeginRecord)
+                        .map(r -> (TxnWALRecord.TxnBeginRecord) r)
+                        .findFirst();
+        if (begin.isEmpty()
+                || history.stream().noneMatch(r -> r instanceof TxnWALRecord.TxnAbort)
+                || history.stream().anyMatch(r -> r instanceof TxnWALRecord.TxnCommitted)) {
+            return Optional.empty();
+        }
+        for (String table : begin.get().tableIds()) {
+            if (hasCommitRecord(table, txnId)) return Optional.empty();
+        }
+        rollbackPendingInstances(txnId);
+        rollbackUpdateLogsIfPresent(txnId);
+        cleanupTxn(txnId);
+        return Optional.of(new TxnResult.AbortResult(txnId, "WAL-confirmed abort"));
+    }
+
+    private boolean hasCommitRecord(String tableId, long txnId) {
+        try {
+            return metastore
+                    .get(
+                            io.github.rawwise.engine.txn.record.TxnCommitRecord.buildMetastoreKey(
+                                    catalogName, databaseName, tableId, txnId))
+                    .isPresent();
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot determine commit decision for " + txnId, e);
+        }
+    }
+
+    private void markContextCommitted(TxnContext ctx) {
+        if (ctx.currentState() == TxnState.DATA_DURABLE)
+            ctx.transitionTo(TxnState.MANIFEST_COMMITTED);
+        if (ctx.currentState() == TxnState.MANIFEST_COMMITTED) ctx.transitionTo(TxnState.PUBLISHED);
+        if (ctx.currentState() == TxnState.PUBLISHED || ctx.currentState() == TxnState.ACTIVE) {
+            ctx.transitionTo(TxnState.COMMITTED);
+        }
+    }
+
+    @Override
     public TxnResult abort(TxnContext ctx) {
+        synchronized (ctx) {
+            if (ctx.currentState() == TxnState.COMMITTED
+                    || ctx.currentState() == TxnState.ACKED
+                    || hasCommitRecord(ctx.primaryTableId(), ctx.txnId())) {
+                return commitLocked(ctx);
+            }
+            return abortLocked(ctx);
+        }
+    }
+
+    private TxnResult abortLocked(TxnContext ctx) {
         long txnId = ctx.txnId();
         log.info("abort: {} reason=user-requested", ctx.identity());
 
@@ -568,12 +735,14 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
                 log.warn(
                         "abort: txn={} DATA_DURABLE with active CommitMarker, refusing unsafe abort",
                         txnId);
-                return new TxnResult.CommitConflict(
+                return new TxnResult.OutcomeUnknown(
                         "Transaction is durable with active marker, cannot safely abort");
             }
         }
 
-        ctx.transitionTo(TxnState.ABORTING);
+        if (ctx.currentState() != TxnState.ABORTING) {
+            ctx.transitionTo(TxnState.ABORTING);
+        }
 
         try {
             rollbackPendingInstances(txnId);
@@ -592,7 +761,64 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
 
     @Override
     public String recover(long txnId) {
+        TxnContext ctx = activeTxnIndex.get(txnId);
+        if (ctx != null) {
+            synchronized (ctx) {
+                return recoverLocked(txnId);
+            }
+        }
+        return recoverLocked(txnId);
+    }
+
+    private String recoverLocked(long txnId) {
         log.info("recover: txnId={}", txnId);
+
+        List<TxnWALRecord.TxnWriteIntent> recoveryIntents = new ArrayList<>();
+        if (walReader != null) {
+            for (Object record : walReader.readByTxnId(txnId)) {
+                if (record instanceof TxnWALRecord.TxnWriteIntent intent)
+                    recoveryIntents.add(intent);
+            }
+        }
+        TxnContext active = activeTxnIndex.get(txnId);
+        Set<String> decisionTables = active != null ? active.tableIds() : new HashSet<>();
+        if (active == null) {
+            for (var intent : recoveryIntents) decisionTables.addAll(intent.tableIds());
+            if (walReader != null) {
+                for (Object record : walReader.readByTxnId(txnId)) {
+                    if (record instanceof TxnWALRecord.TxnBeginRecord begin)
+                        decisionTables.addAll(begin.tableIds());
+                }
+            }
+        }
+        boolean committed = false;
+        for (String table : decisionTables) committed |= hasCommitRecord(table, txnId);
+        if (committed) {
+            List<TxnWALRecord.TxnWriteIntent> intents =
+                    recoveryIntents.isEmpty() ? writeIntentsIndex.get(txnId) : recoveryIntents;
+            if (intents == null || intents.isEmpty()) {
+                throw new IllegalStateException(
+                        "Committed transaction " + txnId + " needs WAL completion evidence");
+            }
+            boolean wasCompleted =
+                    walReader != null
+                            && walReader.readByTxnId(txnId).stream()
+                                            .filter(
+                                                    r ->
+                                                            r instanceof TxnWALRecord.TxnCommitted
+                                                                    || r
+                                                                            instanceof
+                                                                            TxnWALRecord.TxnAbort)
+                                            .reduce((first, last) -> last)
+                                            .orElse(null)
+                                    instanceof TxnWALRecord.TxnCommitted;
+            replayPublishStageOnRecovery(txnId, intents);
+            walWriter.writeCommitted(new TxnWALRecord.TxnCommitted(txnId, txnId, new byte[0]));
+            clock.advanceToAtLeast(txnId);
+            if (active != null) markContextCommitted(active);
+            cleanupTxn(txnId);
+            return (wasCompleted ? "already-committed:" : "recovered-committed:") + txnId;
+        }
 
         // Check if txn is still active
         TxnContext ctx = activeTxnIndex.get(txnId);
@@ -632,16 +858,27 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
         // directly setCommitTs will fall back version number, breaking ShardVersionTracker's
         // monotonic invariant
         // and invalidating subsequent OCC check.here only update when current < txnId.
-        if (tracker != null && intents != null) {
+        if (intents != null) {
             int updatedCount = 0;
             int skippedCount = 0;
             for (TxnWALRecord.TxnWriteIntent intent : intents) {
-                long currentTs = tracker.getCommitTs(intent.keyBytes());
-                if (currentTs < txnId) {
-                    tracker.setCommitTs(intent.keyBytes(), txnId, txnId);
-                    updatedCount++;
-                } else {
-                    skippedCount++;
+                ShardVersionTracker target =
+                        tableTrackerResolver != null
+                                ? tableTrackerResolver.apply(intent.primaryTableId())
+                                : tracker;
+                if (target == null) continue;
+                var lock = target.getCommitLock();
+                lock.lock();
+                try {
+                    long currentTs = target.getCommitTs(intent.keyBytes());
+                    if (currentTs < txnId) {
+                        target.setCommitTs(intent.keyBytes(), txnId, txnId);
+                        updatedCount++;
+                    } else {
+                        skippedCount++;
+                    }
+                } finally {
+                    lock.unlock();
                 }
             }
             log.info(
@@ -656,9 +893,27 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
         // transaction,
         // subsequent read path may not see this commitTs.
         String txnTableName =
-                (intents != null && !intents.isEmpty())
-                        ? intents.get(0).primaryTableId()
-                        : "_default";
+                activeTxnIndex.containsKey(txnId)
+                        ? activeTxnIndex.get(txnId).primaryTableId()
+                        : (intents != null && !intents.isEmpty())
+                                ? intents.get(0).primaryTableId()
+                                : "_default";
+        if (walReader != null && !activeTxnIndex.containsKey(txnId)) {
+            for (Object record : walReader.readByTxnId(txnId)) {
+                if (record instanceof TxnWALRecord.TxnBeginRecord begin) {
+                    txnTableName = begin.tableIds().iterator().next();
+                    break;
+                }
+            }
+        }
+        if (intents != null && !intents.isEmpty()) {
+            for (String table : intents.get(0).tableIds()) {
+                if (hasCommitRecord(table, txnId)) {
+                    txnTableName = table;
+                    break;
+                }
+            }
+        }
 
         try {
             String keyStr =
@@ -672,17 +927,29 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
                             + txnId;
             byte[] key = keyStr.getBytes(java.nio.charset.StandardCharsets.UTF_8);
             byte[] valueBytes =
-                    String.valueOf(txnId).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    new io.github.rawwise.engine.txn.record.TxnCommitRecord(
+                                    txnId,
+                                    txnId,
+                                    txnTableName,
+                                    intents == null || intents.isEmpty()
+                                            ? Set.of(txnTableName)
+                                            : intents.get(0).tableIds(),
+                                    io.github.rawwise.engine.txn.record.TxnCommitRecord
+                                            .UNASSIGNED_SNAPSHOT_ID,
+                                    0L,
+                                    intents == null || intents.isEmpty()
+                                            ? 0
+                                            : intents.get(0).schemaVersion(),
+                                    System.currentTimeMillis(),
+                                    io.github.rawwise.engine.txn.record.CommitType.OLTP)
+                            .toJson();
             List<io.github.rawwise.metastore.Precondition> preconditions =
                     List.of(new io.github.rawwise.metastore.Precondition.NotExists(key));
             List<io.github.rawwise.metastore.Mutation> mutations =
                     List.of(new io.github.rawwise.metastore.Mutation.Put(key, valueBytes));
             metastore.compareAndSwap(preconditions, mutations);
         } catch (IOException | RuntimeException e) {
-            log.warn(
-                    "replayPublishStage: txnId={} failed to write TxnCommitRecord: {}",
-                    txnId,
-                    e.getMessage());
+            throw new IllegalStateException("Failed to restore commit record for " + txnId, e);
         }
 
         try {
@@ -703,16 +970,38 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
                                 ? new io.github.rawwise.metastore.Precondition.ValueEquals(
                                         keyBytes, currentValueOpt.get())
                                 : new io.github.rawwise.metastore.Precondition.NotExists(keyBytes);
-                metastore.compareAndSwap(
+                if (!metastore.compareAndSwap(
                         List.of(precondition),
-                        List.of(new io.github.rawwise.metastore.Mutation.Put(keyBytes, newValue)));
+                        List.of(
+                                new io.github.rawwise.metastore.Mutation.Put(
+                                        keyBytes, newValue)))) {
+                    Optional<byte[]> latest = metastore.get(keyBytes);
+                    if (latest.isEmpty() || ByteBuffer.wrap(latest.get()).getLong() < txnId) {
+                        throw new IllegalStateException(
+                                "Snapshot publication needs retry for " + txnId);
+                    }
+                }
             }
         } catch (IOException | RuntimeException e) {
-            log.warn(
-                    "replayPublishStage: txnId={} failed to update latestSnapshot: {}",
-                    txnId,
-                    e.getMessage());
+            throw new IllegalStateException("Failed to restore snapshot for " + txnId, e);
         }
+        if (intents != null) {
+            for (TxnWALRecord.TxnWriteIntent intent : intents) {
+                byte[] value = intent.valueRef() == null ? new byte[0] : intent.valueRef();
+                versionChainStore.put(
+                        intent.primaryTableId(),
+                        intent.keyBytes(),
+                        new VersionChainStore.VersionEntry(txnId, value, 0));
+                if (lmdbVersionChainStore != null
+                        && !lmdbVersionChainStore.put(
+                                intent.primaryTableId(), intent.keyBytes(), txnId, value)) {
+                    throw new IllegalStateException(
+                            "Version chain completion needs retry for " + txnId);
+                }
+                validateStage.updateCommitTs(intent.primaryTableId(), txnId);
+            }
+        }
+        commitUpdateLogsIfPresent(txnId);
     }
 
     /**
@@ -902,311 +1191,246 @@ public final class TxnOrchestratorImpl implements TxnOrchestrator {
 
     @Override
     public TxnResult commitBatch(BatchCommitRequest request) {
-        String batchId = request.batchId();
-        String idempotencyKey = request.idempotencyKey();
-        log.info(
-                "commitBatch: batchId={} idempotencyKey={} tableId={} expectedShards={} keys={}",
-                batchId,
-                idempotencyKey,
-                request.tableId(),
-                request.expectedShardCount(),
-                request.keys().size());
-
-        // --- Idempotency guard (atomic putIfAbsent to prevent TOCTOU race) ---
-        BatchIdempotencyRecord candidate =
-                new BatchIdempotencyRecord(
-                        batchId,
-                        idempotencyKey,
-                        request.tableId(),
-                        BatchState.OPEN,
-                        request.expectedShardCount(),
-                        List.of(),
-                        0,
-                        0);
-        BatchIdempotencyRecord existing = batchIndex.putIfAbsent(idempotencyKey, candidate);
-        if (existing != null) {
-            if (existing.state() == BatchState.COMMITTED) {
-                log.info(
-                        "commitBatch: idempotent replay detected, batch already COMMITTED idempotencyKey={} txnId={}",
-                        idempotencyKey,
-                        existing.txnId());
-                return new TxnResult.CommitOk(existing.txnId());
+        if (request.expectedShardCount() <= 0) {
+            return new TxnResult.CommitConflict("expectedShardCount must be positive");
+        }
+        if (request.expectedShardCount() > 1) {
+            return new TxnResult.CommitConflict(
+                    "Cross-shard atomic visibility is unavailable; batch commit rejected");
+        }
+        if (request.idempotencyKey() == null || request.idempotencyKey().isBlank()) {
+            return new TxnResult.CommitConflict("Batch idempotency key must not be blank");
+        }
+        int count = request.keys().size();
+        if (count == 0 || count != request.values().size()) {
+            return new TxnResult.CommitConflict("Batch requires a non-empty, paired write set");
+        }
+        List<KeyValuePair> writes = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            byte[] key = request.keys().get(i);
+            byte[] value = request.values().get(i);
+            if (key == null || key.length == 0 || value == null) {
+                return new TxnResult.CommitConflict(
+                        "Batch requires non-empty keys and non-null values");
             }
-            if (existing.state() == BatchState.ABORTED) {
-                log.warn(
-                        "commitBatch: idempotent replay detected, batch was ABORTED idempotencyKey={}",
-                        idempotencyKey);
-                return new TxnResult.CommitConflict("Batch previously aborted: " + idempotencyKey);
+            writes.add(new KeyValuePair(key.clone(), value.clone()));
+        }
+
+        try {
+            byte[] key = batchMetadataKey(request.idempotencyKey());
+            byte[] digest = batchDigest(request, writes);
+            Optional<byte[]> existing = metastore.get(key);
+            if (existing.isPresent()) {
+                return replayBatch(existing.get(), digest);
             }
-            return new TxnResult.CommitConflict(
-                    "Batch with idempotencyKey="
-                            + idempotencyKey
-                            + " is already in progress, state="
-                            + existing.state());
-        }
-        BatchIdempotencyRecord record = candidate;
 
-        // --- Begin batch transaction (H1: guard against orphan record) ---
-        TxnContext ctx;
-        try {
-            ctx = begin(Set.of(request.tableId()), IsolationLevel.READ_COMMITTED);
-        } catch (RuntimeException e) {
-            batchIndex.remove(idempotencyKey);
-            throw e;
-        }
+            // Reserve before begin so racing retries never leave an unmatched WAL BEGIN.
+            byte[] reservation = new BatchMetadata(BATCH_RESERVED, digest, 0, 0).encode();
+            if (!metastore.compareAndSwap(
+                    List.of(new Precondition.NotExists(key)),
+                    List.of(new Mutation.Put(key, reservation)))) {
+                return metastore
+                        .get(key)
+                        .map(value -> replayBatch(value, digest))
+                        .orElseGet(
+                                () ->
+                                        new TxnResult.OutcomeUnknown(
+                                                "Batch reservation not confirmed"));
+            }
 
-        // Update record with actual txnId (CR1: atomic replace to prevent abortBatch race)
-        BatchIdempotencyRecord prev = record;
-        record =
-                new BatchIdempotencyRecord(
-                        batchId,
-                        idempotencyKey,
-                        request.tableId(),
-                        BatchState.OPEN,
-                        request.expectedShardCount(),
-                        List.of(),
-                        ctx.txnId(),
-                        0);
-        if (!batchIndex.replace(idempotencyKey, prev, record)) {
-            abort(ctx);
-            log.warn(
-                    "commitBatch: concurrent abort detected after begin idempotencyKey={}",
-                    idempotencyKey);
-            return new TxnResult.CommitConflict(
-                    "Batch was aborted concurrently: " + idempotencyKey);
-        }
-
-        // --- Record all writes ---
-        for (int i = 0; i < request.keys().size(); i++) {
-            byte[] value = i < request.values().size() ? request.values().get(i) : new byte[0];
-            recordWrite(ctx, request.tableId(), request.keys().get(i), value, 0);
-        }
-
-        // --- Transition OPEN → SHARDS_PREPARED (CR1: atomic replace) ---
-        prev = record;
-        record =
-                new BatchIdempotencyRecord(
-                        batchId,
-                        idempotencyKey,
-                        request.tableId(),
-                        BatchState.SHARDS_PREPARED,
-                        request.expectedShardCount(),
-                        record.shardInstanceIds(),
-                        ctx.txnId(),
-                        0);
-        if (!batchIndex.replace(idempotencyKey, prev, record)) {
-            abort(ctx);
-            log.warn(
-                    "commitBatch: concurrent abort detected during shard prepare idempotencyKey={}",
-                    idempotencyKey);
-            return new TxnResult.CommitConflict(
-                    "Batch was aborted concurrently: " + idempotencyKey);
-        }
-
-        // --- Commit via single pipeline ---
-        try {
+            TxnContext ctx = begin(Set.of(request.tableId()), IsolationLevel.READ_COMMITTED);
+            try {
+                for (KeyValuePair write : writes) {
+                    recordWrite(ctx, request.tableId(), write.key(), write.value(), 0);
+                }
+            } catch (RuntimeException e) {
+                // recordWrite only fills the private buffer; commit has not started.
+                cleanupTxn(ctx.txnId());
+                throw e;
+            }
             TxnResult result = commit(ctx);
-
-            if (result instanceof TxnResult.CommitOk ok) {
-                // commit() internally already completed DurableStage + PublishStage
-                // dataalreadyglobalvisible → directlyatomicjumpto COMMITTED, skip DATA_DURABLE
-                // eliminate race window with abortBatch
-                long commitTs = ok.commitTs();
-                prev = record;
-                record =
-                        new BatchIdempotencyRecord(
-                                batchId,
-                                idempotencyKey,
-                                request.tableId(),
-                                BatchState.COMMITTED,
-                                request.expectedShardCount(),
-                                record.shardInstanceIds(),
-                                ctx.txnId(),
-                                commitTs);
-                if (!batchIndex.replace(idempotencyKey, prev, record)) {
-                    // concurrent abortBatch in the tiny window after commit() returns CommitOk
-                    // preemptively set ABORTED.data committed, must force correct index.
-                    // first try replace(ABORTED, COMMITTED) as final check, fail then put() force
-                    // override.
-                    log.error(
-                            "commitBatch: data committed but abortBatch set ABORTED, "
-                                    + "force-correcting index idempotencyKey={}",
-                            idempotencyKey);
-                    BatchIdempotencyRecord abortedRecord =
-                            new BatchIdempotencyRecord(
-                                    batchId,
-                                    idempotencyKey,
-                                    request.tableId(),
-                                    BatchState.ABORTED,
-                                    request.expectedShardCount(),
-                                    record.shardInstanceIds(),
-                                    ctx.txnId(),
-                                    0);
-                    if (!batchIndex.replace(idempotencyKey, abortedRecord, record)) {
-                        batchIndex.put(idempotencyKey, record);
-                    }
-                }
-
-                // Write WAL TXN_BATCH record (best-effort)
-                try {
-                    walWriter.writeWriteIntent(
-                            new TxnWALRecord.TxnWriteIntent(
-                                    ctx.txnId(),
-                                    Set.of(request.tableId()),
-                                    request.tableId(),
-                                    0,
-                                    0L,
-                                    IsolationLevel.READ_COMMITTED,
-                                    0,
-                                    ("__batch__:" + batchId)
-                                            .getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                                    new byte[0],
-                                    TxnWALRecord.WriteType.UPSERT,
-                                    0,
-                                    0,
-                                    0));
-                } catch (RuntimeException e) {
-                    log.warn(
-                            "commitBatch: WAL write failed, batch already committed idempotencyKey={}",
-                            idempotencyKey,
-                            e);
-                }
-
-                log.info(
-                        "commitBatch: batchId={} idempotencyKey={} COMMITTED txnId={} commitTs={}",
-                        batchId,
-                        idempotencyKey,
-                        ctx.txnId(),
-                        commitTs);
+            BatchMetadata terminal;
+            if (result instanceof TxnResult.CommitOk ok && ok.commitTs() > 0) {
+                terminal = new BatchMetadata(BATCH_COMMITTED, digest, ctx.txnId(), ok.commitTs());
+            } else if (result instanceof TxnResult.CommitConflict
+                    || result instanceof TxnResult.AbortResult) {
+                terminal = new BatchMetadata(BATCH_ABORTED, digest, ctx.txnId(), 0);
+            } else if (result instanceof TxnResult.OutcomeUnknown) {
                 return result;
+            } else {
+                return new TxnResult.OutcomeUnknown(
+                        "Batch transaction did not confirm its outcome");
             }
 
-            // Commit failed (OCC conflict etc.) — mark ABORTED (CR1: atomic replace)
-            prev = record;
-            record =
-                    new BatchIdempotencyRecord(
-                            batchId,
-                            idempotencyKey,
-                            request.tableId(),
-                            BatchState.ABORTED,
-                            request.expectedShardCount(),
-                            record.shardInstanceIds(),
-                            ctx.txnId(),
-                            0);
-            batchIndex.replace(idempotencyKey, prev, record);
-            log.warn(
-                    "commitBatch: batchId={} idempotencyKey={} failed: {}",
-                    batchId,
-                    idempotencyKey,
-                    result.message());
+            // Publication and this acknowledgment are separate. Never undo an ambiguous commit.
+            if (!metastore.compareAndSwap(
+                    List.of(new Precondition.ValueEquals(key, reservation)),
+                    List.of(new Mutation.Put(key, terminal.encode())))) {
+                return new TxnResult.OutcomeUnknown("Batch terminal state not confirmed");
+            }
             return result;
+        } catch (IOException | RuntimeException e) {
+            log.warn("commitBatch: could not confirm batch outcome", e);
+            return new TxnResult.OutcomeUnknown("Batch outcome not confirmed");
+        }
+    }
 
-        } catch (RuntimeException e) {
-            log.error(
-                    "commitBatch: batchId={} idempotencyKey={} commit failed, aborting",
-                    batchId,
-                    idempotencyKey,
-                    e);
-            abort(ctx);
+    private byte[] batchMetadataKey(String idempotencyKey) {
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            throw new IllegalArgumentException("Batch idempotency key must not be blank");
+        }
+        Base64.Encoder encoder = Base64.getUrlEncoder().withoutPadding();
+        return ("/txn_batch/v1/"
+                        + encoder.encodeToString(batchUtf8(catalogName))
+                        + "/"
+                        + encoder.encodeToString(batchUtf8(databaseName))
+                        + "/"
+                        + encoder.encodeToString(batchUtf8(idempotencyKey)))
+                .getBytes(StandardCharsets.UTF_8);
+    }
 
-            prev = record;
-            record =
-                    new BatchIdempotencyRecord(
-                            batchId,
-                            idempotencyKey,
-                            request.tableId(),
-                            BatchState.ABORTED,
-                            request.expectedShardCount(),
-                            record.shardInstanceIds(),
-                            ctx.txnId(),
-                            0);
-            batchIndex.replace(idempotencyKey, prev, record);
+    private static byte[] batchUtf8(String value) {
+        if (!StandardCharsets.UTF_8.newEncoder().canEncode(value)) {
+            throw new IllegalArgumentException("Batch identifier is not valid UTF-8 text");
+        }
+        return value.getBytes(StandardCharsets.UTF_8);
+    }
 
-            return new TxnResult.CommitConflict("Batch commit failed: " + e.getMessage());
+    private static byte[] batchDigest(BatchCommitRequest request, List<KeyValuePair> writes) {
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+        ByteBuffer scratch = ByteBuffer.allocate(Integer.BYTES);
+        updateBatchDigest(digest, scratch, batchUtf8(request.tableId()));
+        updateBatchDigest(digest, scratch, batchUtf8(request.batchId()));
+        digest.update(
+                ByteBuffer.allocate(3 * Integer.BYTES + Long.BYTES)
+                        .putInt(Long.BYTES)
+                        .putLong(request.baseSnapshotId())
+                        .putInt(Integer.BYTES)
+                        .putInt(writes.size())
+                        .array());
+        for (KeyValuePair write : writes) {
+            updateBatchDigest(digest, scratch, write.key());
+            updateBatchDigest(digest, scratch, write.value());
+        }
+        return digest.digest();
+    }
+
+    private static void updateBatchDigest(MessageDigest digest, ByteBuffer scratch, byte[] value) {
+        scratch.putInt(0, value.length);
+        digest.update(scratch.array(), 0, Integer.BYTES);
+        digest.update(value);
+    }
+
+    private static TxnResult replayBatch(byte[] record, byte[] digest) {
+        BatchMetadata metadata = BatchMetadata.decode(record);
+        return switch (metadata.status()) {
+            case BATCH_COMMITTED ->
+                    MessageDigest.isEqual(metadata.digest(), digest)
+                            ? new TxnResult.CommitOk(metadata.commitTs())
+                            : new TxnResult.CommitConflict(
+                                    "Batch idempotency key reused with different input");
+            case BATCH_ABORTED -> new TxnResult.CommitConflict("Batch was previously aborted");
+            default -> new TxnResult.OutcomeUnknown("Batch reservation has no terminal outcome");
+        };
+    }
+
+    private record BatchMetadata(byte status, byte[] digest, long txnId, long commitTs) {
+        private static final int FRAME_LENGTH = 1 + BATCH_DIGEST_LENGTH + 2 * Long.BYTES;
+
+        byte[] encode() {
+            return ByteBuffer.allocate(FRAME_LENGTH)
+                    .put(status)
+                    .put(digest)
+                    .putLong(txnId)
+                    .putLong(commitTs)
+                    .array();
+        }
+
+        static BatchMetadata decode(byte[] value) {
+            if (value.length != FRAME_LENGTH) {
+                throw new IllegalArgumentException("Invalid batch metadata length");
+            }
+            ByteBuffer frame = ByteBuffer.wrap(value);
+            byte status = frame.get();
+            byte[] digest = new byte[BATCH_DIGEST_LENGTH];
+            frame.get(digest);
+            long txnId = frame.getLong();
+            long commitTs = frame.getLong();
+            boolean valid =
+                    switch (status) {
+                        case BATCH_RESERVED -> txnId == 0 && commitTs == 0;
+                        case BATCH_COMMITTED -> txnId > 0 && commitTs > 0;
+                        case BATCH_ABORTED ->
+                                commitTs == 0
+                                        && (txnId > 0
+                                                || (txnId == 0
+                                                        && Arrays.equals(
+                                                                digest,
+                                                                new byte[BATCH_DIGEST_LENGTH])));
+                        default -> false;
+                    };
+            if (!valid) {
+                throw new IllegalArgumentException("Invalid batch metadata state");
+            }
+            return new BatchMetadata(status, digest, txnId, commitTs);
         }
     }
 
     @Override
     public TxnResult abortBatch(String idempotencyKey) {
-        log.info("abortBatch: idempotencyKey={}", idempotencyKey);
-
-        BatchIdempotencyRecord existing = batchIndex.get(idempotencyKey);
-        if (existing != null) {
-            if (existing.state() == BatchState.COMMITTED) {
-                log.warn(
-                        "abortBatch: cannot abort already COMMITTED batch idempotencyKey={}",
-                        idempotencyKey);
-                return new TxnResult.CommitConflict(
-                        "Cannot abort committed batch: " + idempotencyKey);
-            }
-            if (existing.state().isAbortable()) {
-                BatchIdempotencyRecord aborted =
-                        new BatchIdempotencyRecord(
-                                existing.batchId(),
-                                idempotencyKey,
-                                existing.tableId(),
-                                BatchState.ABORTED,
-                                existing.shardCount(),
-                                existing.shardInstanceIds(),
-                                existing.txnId(),
-                                existing.commitTs());
-                if (batchIndex.replace(idempotencyKey, existing, aborted)) {
-                    log.info(
-                            "abortBatch: idempotencyKey={} transitioned to ABORTED",
-                            idempotencyKey);
-                } else {
-                    // CAS fail: state changed by concurrent commitBatch, re-read to confirm
-                    BatchIdempotencyRecord current = batchIndex.get(idempotencyKey);
-                    if (current != null && current.state() == BatchState.COMMITTED) {
-                        log.warn(
-                                "abortBatch: batch already COMMITTED by concurrent commitBatch idempotencyKey={}",
-                                idempotencyKey);
-                        return new TxnResult.CommitConflict(
-                                "Cannot abort committed batch: " + idempotencyKey);
-                    }
-                    log.info(
-                            "abortBatch: idempotencyKey={} state already changed by concurrent commitBatch",
-                            idempotencyKey);
+        try {
+            byte[] key = batchMetadataKey(idempotencyKey);
+            Optional<byte[]> existing = metastore.get(key);
+            if (existing.isEmpty()) {
+                byte[] tombstone =
+                        new BatchMetadata(BATCH_ABORTED, new byte[BATCH_DIGEST_LENGTH], 0, 0)
+                                .encode();
+                if (metastore.compareAndSwap(
+                        List.of(new Precondition.NotExists(key)),
+                        List.of(new Mutation.Put(key, tombstone)))) {
+                    return new TxnResult.AbortResult(0, "Batch aborted");
                 }
+                existing = metastore.get(key);
             }
+            if (existing.isPresent()) {
+                BatchMetadata metadata = BatchMetadata.decode(existing.get());
+                return switch (metadata.status()) {
+                    case BATCH_COMMITTED ->
+                            new TxnResult.CommitConflict("Cannot abort committed batch");
+                    case BATCH_ABORTED ->
+                            new TxnResult.AbortResult(metadata.txnId(), "Batch aborted");
+                    default ->
+                            new TxnResult.OutcomeUnknown(
+                                    "Batch reservation has no terminal outcome");
+                };
+            }
+        } catch (IOException | RuntimeException e) {
+            log.warn("abortBatch: could not confirm batch outcome", e);
         }
-
-        return new TxnResult.AbortResult(0, "batch aborted: " + idempotencyKey);
+        return new TxnResult.OutcomeUnknown("Batch abort not confirmed");
     }
 
     @Override
     public String decideBatchRecovery(String idempotencyKey) {
-        log.info("decideBatchRecovery: idempotencyKey={}", idempotencyKey);
-
-        // Check in-memory batch index first
-        BatchIdempotencyRecord record = batchIndex.get(idempotencyKey);
-        if (record != null) {
-            if (record.state() == BatchState.COMMITTED) {
-                return "already-committed";
-            }
-            if (record.state() == BatchState.ABORTED) {
-                return "already-aborted";
-            }
-            return "needs-recovery:" + record.state();
-        }
-
-        // Check Metastore for batch commit record
         try {
-            String keyStr =
-                    "/txn_commit_record/"
-                            + catalogName
-                            + "/"
-                            + databaseName
-                            + "/batch/"
-                            + idempotencyKey;
-            byte[] key = keyStr.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            if (metastore.get(key).isPresent()) {
-                return "already-committed";
+            Optional<byte[]> existing = metastore.get(batchMetadataKey(idempotencyKey));
+            if (existing.isEmpty()) {
+                return "needs-abort";
             }
+            return switch (BatchMetadata.decode(existing.get()).status()) {
+                case BATCH_COMMITTED -> "already-committed";
+                case BATCH_ABORTED -> "already-aborted";
+                default -> "needs-recovery:UNKNOWN";
+            };
         } catch (IOException | RuntimeException e) {
-            log.warn("decideBatchRecovery: Metastore read failed for {}", idempotencyKey, e);
+            log.warn("decideBatchRecovery: could not read batch outcome", e);
+            return "needs-recovery:UNKNOWN";
         }
-        return "needs-abort";
     }
 
     // ================================================================

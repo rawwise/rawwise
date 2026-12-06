@@ -62,6 +62,9 @@ public class DefaultDurableStage implements DurableStage {
             return DurableStage.DurableResult.of(emptyDigest, 0, 0, false);
         }
 
+        String tableId = writeIntents.getFirst().primaryTableId();
+        requireWritableTarget(ctx.txnId(), tableId, lmdbInstance);
+
         // Step 1: compute sealedDigest CRC32(compute digest before all data write)
         byte[] sealedDigest = computeSealedDigest(writeIntents);
 
@@ -85,61 +88,42 @@ public class DefaultDurableStage implements DurableStage {
 
         // Step 3: WAL TXN_PREPARE_AND_DURABLE first (WAL-ahead, INV-002/CCI-006)
         // Step 4: LMDB batchPut + CommitMarker (INV-006)
-        // TODO: wrap batchPut + CommitMarker in single LMDB write transaction
-        boolean commitMarkerWritten = false;
         try {
-            if (lmdbInstance != null && !lmdbInstance.readOnly()) {
-                // WAL-ahead: write PREPARE_AND_DURABLE before data hits disk
-                if (walWriter != null) {
-                    walWriter.writePrepareAndDurable(
-                            new TxnWALRecord.TxnPrepareAndDurable(
-                                    ctx.txnId(),
-                                    sealedDigest, // writeSetDigest
-                                    List.of(), // stagingRefs (placeholder)
-                                    sealedDigest, // sealedDigest
-                                    System.currentTimeMillis(),
-                                    keys // writtenKeys
-                                    ));
-                    log.debug("DurableStage: txn={} WAL PREPARE_AND_DURABLE written", ctx.txnId());
-                }
-
-                faultInjector.inject(
-                        FaultInjector.InjectionPoint.AFTER_WAL_WRITE_BEFORE_LMDB_WRITE);
-
-                LmdbInstance.BatchPutResult batchResult =
-                        lmdbInstance.batchPutWithMarker(
-                                keys,
-                                values,
-                                ("__commit_marker__:" + ctx.txnId())
-                                        .getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                                new byte[] {1});
-                if (batchResult != null) {
-                    log.info(
-                            "DurableStage: txn={} batchPutWithMarker {} records (atomic data+marker), status={}",
-                            ctx.txnId(),
-                            batchResult.writtenCount(),
-                            batchResult.status());
-                } else {
-                    log.info(
-                            "DurableStage: txn={} batchPutWithMarker returned null (mock or no-op)",
-                            ctx.txnId());
-                }
-
-                faultInjector.inject(
-                        FaultInjector.InjectionPoint.AFTER_LMDB_TXN_COMMIT_BEFORE_MARKER_PERSIST);
-
-                commitMarkerWritten = true;
-                log.info(
-                        "DurableStage: txn={} CommitMarker written atomically with data",
-                        ctx.txnId());
-            } else {
-                log.warn(
-                        "DurableStage: txn={} LMDB instance is read-only or null, skip batchPut",
-                        ctx.txnId());
+            if (walWriter != null) {
+                walWriter.writePrepareAndDurable(
+                        new TxnWALRecord.TxnPrepareAndDurable(
+                                ctx.txnId(),
+                                sealedDigest,
+                                List.of(),
+                                sealedDigest,
+                                System.currentTimeMillis(),
+                                keys));
+                log.debug("DurableStage: txn={} WAL PREPARE_AND_DURABLE written", ctx.txnId());
             }
+
+            faultInjector.inject(FaultInjector.InjectionPoint.AFTER_WAL_WRITE_BEFORE_LMDB_WRITE);
+
+            LmdbInstance.BatchPutResult batchResult =
+                    lmdbInstance.batchPutWithMarker(
+                            keys,
+                            values,
+                            ("__commit_marker__:" + ctx.txnId())
+                                    .getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                            new byte[] {1});
+            requireSuccessfulBatch(ctx.txnId(), tableId, keys.size(), batchResult);
+            log.info(
+                    "DurableStage: txn={} batchPutWithMarker {} records (atomic data+marker),"
+                            + " status={}",
+                    ctx.txnId(),
+                    batchResult.writtenCount(),
+                    batchResult.status());
+
+            faultInjector.inject(
+                    FaultInjector.InjectionPoint.AFTER_LMDB_TXN_COMMIT_BEFORE_MARKER_PERSIST);
+        } catch (IllegalStateException e) {
+            throw e;
         } catch (Exception e) {
             log.error("DurableStage: txn={} failed", ctx.txnId(), e);
-            // TODO: if batchPut fails after WAL write, recovery path handles via RecoverStage
             throw new RuntimeException("DurableStage failed for txn=" + ctx.txnId(), e);
         }
 
@@ -147,8 +131,7 @@ public class DefaultDurableStage implements DurableStage {
                 keys.stream().mapToLong(k -> k.length).sum()
                         + values.stream().mapToLong(v -> v.length).sum();
 
-        return DurableStage.DurableResult.of(
-                sealedDigest, keys.size(), totalBytes, commitMarkerWritten);
+        return DurableStage.DurableResult.of(sealedDigest, keys.size(), totalBytes, true);
     }
 
     /**
@@ -179,6 +162,18 @@ public class DefaultDurableStage implements DurableStage {
             grouped.computeIfAbsent(intent.primaryTableId(), k -> new ArrayList<>()).add(intent);
         }
 
+        if (grouped.size() > 1) {
+            throw new IllegalStateException(
+                    "Cross-table writes require recoverable isolation; not supported");
+        }
+
+        Map<String, LmdbInstance> targets = new LinkedHashMap<>();
+        for (String tableId : grouped.keySet()) {
+            LmdbInstance target = tableLmdbResolver.apply(tableId);
+            requireWritableTarget(ctx.txnId(), tableId, target);
+            targets.put(tableId, target);
+        }
+
         // Step 2: global sealedDigest(cross-table, by key lexicographic)
         byte[] sealedDigest = computeSealedDigest(writeIntents);
 
@@ -199,40 +194,26 @@ public class DefaultDurableStage implements DurableStage {
                             System.currentTimeMillis(),
                             allKeys));
             log.debug(
-                    "DurableStage(multi-table): txn={} WAL PREPARE_AND_DURABLE written for {} tables",
+                    "DurableStage(multi-table): txn={} WAL PREPARE_AND_DURABLE written for {}"
+                            + " tables",
                     ctx.txnId(),
                     grouped.size());
         }
 
         faultInjector.inject(FaultInjector.InjectionPoint.AFTER_WAL_WRITE_BEFORE_LMDB_WRITE);
 
-        // Step 5: dispatch batchPutWithMarker by tableId
-        // anytablefail → throwexception; successful tables' rollback handled by TxnOrchestratorImpl
-        // in catch
-        // (rollbackPendingInstances + recover stage reads Metastore TxnCommitRecord to decide
-        // replay or rollback)
+        // Step 5: dispatch batchPutWithMarker by tableId.
+        // A later runtime failure can leave earlier tables written; no old values are restored
+        // here.
         long totalBytes = 0;
         int totalCount = 0;
-        boolean allMarkersWritten = true;
         List<String> writtenTables = new ArrayList<>();
 
         try {
             for (Map.Entry<String, List<TxnWALRecord.TxnWriteIntent>> entry : grouped.entrySet()) {
                 String tableId = entry.getKey();
                 List<TxnWALRecord.TxnWriteIntent> tableIntents = entry.getValue();
-                LmdbInstance lmdbInstance = tableLmdbResolver.apply(tableId);
-                if (lmdbInstance == null) {
-                    throw new IllegalStateException(
-                            "tableLmdbResolver returned null for tableId=" + tableId);
-                }
-                if (lmdbInstance.readOnly()) {
-                    log.warn(
-                            "DurableStage(multi-table): txn={} table={} LMDB read-only, skip",
-                            ctx.txnId(),
-                            tableId);
-                    allMarkersWritten = false;
-                    continue;
-                }
+                LmdbInstance lmdbInstance = targets.get(tableId);
 
                 List<byte[]> keys = new ArrayList<>();
                 List<byte[]> values = new ArrayList<>();
@@ -254,31 +235,26 @@ public class DefaultDurableStage implements DurableStage {
                                 ("__commit_marker__:" + ctx.txnId())
                                         .getBytes(java.nio.charset.StandardCharsets.UTF_8),
                                 new byte[] {1});
+                requireSuccessfulBatch(ctx.txnId(), tableId, keys.size(), batchResult);
                 writtenTables.add(tableId);
-                if (batchResult != null) {
-                    totalCount += batchResult.writtenCount();
-                }
+                totalCount += batchResult.writtenCount();
                 totalBytes +=
                         keys.stream().mapToLong(k -> k.length).sum()
                                 + values.stream().mapToLong(v -> v.length).sum();
 
-                if (batchResult != null) {
-                    log.info(
-                            "DurableStage(multi-table): txn={} table={} marker+data written ({} records, status={})",
-                            ctx.txnId(),
-                            tableId,
-                            batchResult.writtenCount(),
-                            batchResult.status());
-                } else {
-                    log.info(
-                            "DurableStage(multi-table): txn={} table={} batchPutWithMarker returned null",
-                            ctx.txnId(),
-                            tableId);
-                }
+                log.info(
+                        "DurableStage(multi-table): txn={} table={} marker+data written ({}"
+                                + " records, status={})",
+                        ctx.txnId(),
+                        tableId,
+                        batchResult.writtenCount(),
+                        batchResult.status());
 
                 faultInjector.inject(
                         FaultInjector.InjectionPoint.AFTER_LMDB_TXN_COMMIT_BEFORE_MARKER_PERSIST);
             }
+        } catch (IllegalStateException e) {
+            throw e;
         } catch (Exception e) {
             log.error(
                     "DurableStage(multi-table): txn={} failed after writing tables={}",
@@ -293,8 +269,39 @@ public class DefaultDurableStage implements DurableStage {
                     e);
         }
 
-        return DurableStage.DurableResult.of(
-                sealedDigest, totalCount, totalBytes, allMarkersWritten);
+        return DurableStage.DurableResult.of(sealedDigest, totalCount, totalBytes, true);
+    }
+
+    private static void requireWritableTarget(long txnId, String tableId, LmdbInstance target) {
+        if (target == null || target.readOnly()) {
+            throw new IllegalStateException(
+                    "DurableStage target unavailable: txnId="
+                            + txnId
+                            + ", tableId="
+                            + tableId
+                            + ", status="
+                            + (target == null ? "MISSING" : "READ_ONLY")
+                            + ", count=0");
+        }
+    }
+
+    private static void requireSuccessfulBatch(
+            long txnId, String tableId, int expectedCount, LmdbInstance.BatchPutResult result) {
+        if (result == null
+                || result.status() != LmdbInstance.PutStatus.SUCCESS
+                || result.writtenCount() != expectedCount) {
+            throw new IllegalStateException(
+                    "DurableStage batch failed: txnId="
+                            + txnId
+                            + ", tableId="
+                            + tableId
+                            + ", status="
+                            + (result == null ? "null" : result.status())
+                            + ", count="
+                            + (result == null ? "null" : result.writtenCount())
+                            + ", expectedCount="
+                            + expectedCount);
+        }
     }
 
     private static final byte[] REC_MAGIC = {0x52, 0x45, 0x43};

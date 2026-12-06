@@ -494,11 +494,28 @@ public class GrpcBackendClient implements BackendClient, AutoCloseable {
 
     @Override
     public TxnHandle beginTxn(Set<String> tableIds, IsolationLevel level) {
+        return beginTxn(tableIds, level, false);
+    }
+
+    public TxnHandle beginRecoverableTxn(Set<String> tableIds, IsolationLevel level) {
+        return beginTxn(tableIds, level, true);
+    }
+
+    private TxnHandle beginTxn(Set<String> tableIds, IsolationLevel level, boolean enableRecovery) {
         try {
+            if (enableRecovery
+                    && !txnStub.withDeadlineAfter(rpcTimeoutSeconds, TimeUnit.SECONDS)
+                            .getTxnRecoveryCapability(
+                                    TxnRecoveryCapabilityRequest.getDefaultInstance())
+                            .getSupported()) {
+                throw new IllegalStateException(
+                        "Server does not support authenticated transaction recovery");
+            }
             BeginTxnRequest request =
                     BeginTxnRequest.newBuilder()
                             .addAllTableIds(tableIds)
                             .setIsolationLevel(level.name())
+                            .setEnableRecovery(enableRecovery)
                             .build();
 
             BeginTxnResponse response =
@@ -506,6 +523,10 @@ public class GrpcBackendClient implements BackendClient, AutoCloseable {
                             .beginTxn(request);
 
             long txnId = response.getTxnId();
+            if (enableRecovery && response.getRecoveryId().isEmpty()) {
+                throw new IllegalStateException(
+                        "Server did not issue a transaction recovery identity");
+            }
             if (txnId <= 0) {
                 throw new RuntimeException("Backend returned invalid txnId: " + txnId);
             }
@@ -519,7 +540,12 @@ public class GrpcBackendClient implements BackendClient, AutoCloseable {
                     nodeAssignments);
 
             return new TxnHandle(
-                    txnId, level, tableIds, nodeAssignments, System.currentTimeMillis());
+                    txnId,
+                    level,
+                    tableIds,
+                    nodeAssignments,
+                    System.currentTimeMillis(),
+                    response.getRecoveryId());
         } catch (Exception e) {
             log.error("beginTxn failed", e);
             throw new RuntimeException("Failed to begin transaction: " + e.getMessage(), e);
@@ -528,8 +554,17 @@ public class GrpcBackendClient implements BackendClient, AutoCloseable {
 
     @Override
     public TxnResult commitTxn(long txnId) {
+        return commitTxn(txnId, "");
+    }
+
+    public TxnResult commitTxn(TxnHandle handle) {
+        return commitTxn(handle.txnId(), handle.recoveryId());
+    }
+
+    private TxnResult commitTxn(long txnId, String recoveryId) {
         try {
-            CommitTxnRequest request = CommitTxnRequest.newBuilder().setTxnId(txnId).build();
+            CommitTxnRequest request =
+                    CommitTxnRequest.newBuilder().setTxnId(txnId).setRecoveryId(recoveryId).build();
 
             CommitTxnResponse response =
                     txnStub.withDeadlineAfter(rpcTimeoutSeconds, TimeUnit.SECONDS)
@@ -538,20 +573,33 @@ public class GrpcBackendClient implements BackendClient, AutoCloseable {
             if (response.getSuccess()) {
                 log.info("commitTxn: txnId={} committed at ts={}", txnId, response.getCommitTs());
                 return new TxnResult.CommitOk(response.getCommitTs());
-            } else {
-                log.warn("commitTxn: txnId={} conflict: {}", txnId, response.getConflictReason());
-                return new TxnResult.CommitConflict(response.getConflictReason());
             }
+            return switch (response.getOutcome()) {
+                case TXN_OUTCOME_OCC_CONFLICT ->
+                        new TxnResult.CommitConflict(response.getConflictReason());
+                case TXN_OUTCOME_ABORTED ->
+                        new TxnResult.AbortResult(txnId, response.getConflictReason());
+                default -> new TxnResult.OutcomeUnknown(response.getConflictReason());
+            };
         } catch (Exception e) {
             log.error("commitTxn failed for txnId={}", txnId, e);
-            return new TxnResult.CommitConflict("gRPC error: " + e.getMessage());
+            return new TxnResult.OutcomeUnknown("gRPC error: " + e.getMessage());
         }
     }
 
     @Override
     public TxnResult abortTxn(long txnId) {
+        return abortTxn(txnId, "");
+    }
+
+    public TxnResult abortTxn(TxnHandle handle) {
+        return abortTxn(handle.txnId(), handle.recoveryId());
+    }
+
+    private TxnResult abortTxn(long txnId, String recoveryId) {
         try {
-            AbortTxnRequest request = AbortTxnRequest.newBuilder().setTxnId(txnId).build();
+            AbortTxnRequest request =
+                    AbortTxnRequest.newBuilder().setTxnId(txnId).setRecoveryId(recoveryId).build();
 
             AbortTxnResponse response =
                     txnStub.withDeadlineAfter(rpcTimeoutSeconds, TimeUnit.SECONDS)
@@ -562,10 +610,40 @@ public class GrpcBackendClient implements BackendClient, AutoCloseable {
                     txnId,
                     response.getSuccess(),
                     response.getReason());
-            return new TxnResult.AbortResult(txnId, response.getReason());
+            if (response.getSuccess() && response.getOutcome() == TxnOutcome.TXN_OUTCOME_ABORTED) {
+                return new TxnResult.AbortResult(txnId, response.getReason());
+            }
+            if (response.getOutcome() == TxnOutcome.TXN_OUTCOME_COMMITTED) {
+                return new TxnResult.AlreadyCommitted(response.getCommitTs());
+            }
+            if (response.getOutcome() == TxnOutcome.TXN_OUTCOME_OCC_CONFLICT) {
+                return new TxnResult.CommitConflict(response.getReason());
+            }
+            return new TxnResult.OutcomeUnknown(response.getReason());
         } catch (Exception e) {
             log.error("abortTxn failed for txnId={}", txnId, e);
-            return new TxnResult.AbortResult(txnId, "gRPC error: " + e.getMessage());
+            return new TxnResult.OutcomeUnknown("gRPC error: " + e.getMessage());
+        }
+    }
+
+    public TxnResult queryTxnOutcome(String recoveryId) {
+        try {
+            var response =
+                    txnStub.withDeadlineAfter(rpcTimeoutSeconds, TimeUnit.SECONDS)
+                            .queryTxnOutcome(
+                                    QueryTxnOutcomeRequest.newBuilder()
+                                            .setRecoveryId(recoveryId)
+                                            .build());
+            return switch (response.getOutcome()) {
+                case TXN_OUTCOME_COMMITTED -> new TxnResult.CommitOk(response.getCommitTs());
+                case TXN_OUTCOME_ABORTED ->
+                        new TxnResult.AbortResult(response.getTxnId(), response.getReason());
+                case TXN_OUTCOME_OCC_CONFLICT -> new TxnResult.CommitConflict(response.getReason());
+                default -> new TxnResult.OutcomeUnknown(response.getReason());
+            };
+        } catch (StatusRuntimeException e) {
+            return new TxnResult.OutcomeUnknown(
+                    "Transaction outcome query failed: " + e.getStatus().getCode());
         }
     }
 

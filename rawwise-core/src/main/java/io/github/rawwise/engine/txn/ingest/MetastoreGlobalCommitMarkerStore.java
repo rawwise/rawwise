@@ -4,10 +4,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
 import io.github.rawwise.common.collection.iterator.CloseableIterator;
+import io.github.rawwise.metastore.InMemoryMetastore;
 import io.github.rawwise.metastore.KeyValue;
 import io.github.rawwise.metastore.Metastore;
 import io.github.rawwise.metastore.Mutation;
 import io.github.rawwise.metastore.Precondition;
+import io.github.rawwise.metastore.RocksdbMetastore;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -46,6 +48,18 @@ public class MetastoreGlobalCommitMarkerStore implements GlobalCommitMarkerStore
         this.objectMapper = createObjectMapper();
     }
 
+    public final boolean usesMetastore(Metastore expected) {
+        return getClass() == MetastoreGlobalCommitMarkerStore.class && metastore == expected;
+    }
+
+    // A timed-out remote CAS can still write after an in-process routing fence is released.
+    public final boolean usesLocalCasOn(Metastore expected) {
+        return getClass() == MetastoreGlobalCommitMarkerStore.class
+                && metastore == expected
+                && (metastore.getClass() == InMemoryMetastore.class
+                        || metastore.getClass() == RocksdbMetastore.class);
+    }
+
     private static ObjectMapper createObjectMapper() {
         ObjectMapper mapper = new ObjectMapper();
         mapper.registerModule(new Jdk8Module());
@@ -58,13 +72,19 @@ public class MetastoreGlobalCommitMarkerStore implements GlobalCommitMarkerStore
 
     @Override
     public boolean create(GlobalCommitMarker marker) throws IOException {
+        return create(marker, null);
+    }
+
+    public final boolean create(GlobalCommitMarker marker, Precondition routeFence)
+            throws IOException {
         Objects.requireNonNull(marker, "marker must not be null");
         byte[] key =
                 buildKey(marker.catalog(), marker.database(), marker.table(), marker.batchId());
         byte[] value = serialize(marker);
+        var absent = new Precondition.NotExists(key);
         boolean success =
                 metastore.compareAndSwap(
-                        List.of(new Precondition.NotExists(key)),
+                        routeFence == null ? List.of(absent) : List.of(routeFence, absent),
                         List.of(new Mutation.Put(key, value)));
         if (success) {
             log.info(
@@ -77,7 +97,7 @@ public class MetastoreGlobalCommitMarkerStore implements GlobalCommitMarkerStore
                     marker.state());
         } else {
             log.warn(
-                    "GlobalCommitMarker already exists: batchId={} table={}.{}.{}",
+                    "GlobalCommitMarker CAS rejected: batchId={} table={}.{}.{}",
                     marker.batchId(),
                     marker.catalog(),
                     marker.database(),
@@ -93,16 +113,39 @@ public class MetastoreGlobalCommitMarkerStore implements GlobalCommitMarkerStore
         }
         byte[] prefix = KEY_PREFIX.getBytes(StandardCharsets.UTF_8);
         String suffix = "/" + batchId;
+        GlobalCommitMarker match = null;
         try (CloseableIterator<KeyValue> it = metastore.scan(prefix)) {
             while (it.hasNext()) {
                 KeyValue kv = it.next();
                 String keyStr = new String(kv.key(), StandardCharsets.UTF_8);
-                if (keyStr.endsWith(suffix)) {
-                    return Optional.of(deserialize(kv.value()));
-                }
+                if (!keyStr.endsWith(suffix)) continue;
+                var marker = deserialize(kv.value());
+                if (!batchId.equals(marker.batchId())) continue;
+                if (match != null)
+                    throw new IOException("Batch ID is ambiguous without a table: " + batchId);
+                match = marker;
             }
         }
-        return Optional.empty();
+        return Optional.ofNullable(match);
+    }
+
+    public Optional<GlobalCommitMarker> loadForTable(String tableId, String batchId)
+            throws IOException {
+        String[] parts = tableId.split("\\.", -1);
+        if (parts.length != 3
+                || java.util.Arrays.stream(parts).anyMatch(String::isBlank)
+                || tableId.contains("/")
+                || batchId.isBlank()
+                || batchId.contains("/")) {
+            throw new IllegalArgumentException("Invalid qualified table or batch ID");
+        }
+        var data = metastore.get(buildKey(parts[0], parts[1], parts[2], batchId));
+        if (data.isEmpty()) return Optional.empty();
+        var marker = deserialize(data.orElseThrow());
+        if (!tableId.equals(marker.tableId()) || !batchId.equals(marker.batchId())) {
+            throw new IOException("Batch decision does not match its metastore key");
+        }
+        return Optional.of(marker);
     }
 
     @Override

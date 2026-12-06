@@ -138,12 +138,20 @@ public class QueryRoutes {
                         results.addAll(executeDataSqlsParallel(ctx, pendingDataSqls, database));
                         pendingDataSqls.clear();
                     }
+                    if (sessionManager.getTxnSession(ctx).txnId() > 0) {
+                        handleCommit(ctx);
+                        return;
+                    }
                     results.add(executeCommitInline(ctx));
                     break;
                 } else if (sqlUpper.startsWith("ROLLBACK")) {
                     if (!pendingDataSqls.isEmpty()) {
                         results.addAll(executeDataSqlsParallel(ctx, pendingDataSqls, database));
                         pendingDataSqls.clear();
+                    }
+                    if (sessionManager.getTxnSession(ctx).txnId() > 0) {
+                        handleRollback(ctx);
+                        return;
                     }
                     results.add(executeRollbackInline(ctx));
                     break;
@@ -1176,75 +1184,60 @@ public class QueryRoutes {
 
         try {
             TxnResult result = backendClient.commitTxn(currentTxn.txnId());
-            sessionManager.clearTxnSession(ctx);
-
-            if (result.isSuccess()) {
-                long commitTs = ((TxnResult.CommitOk) result).commitTs();
-                ctx.json(
-                        QueryResponseDto.builder()
-                                .jobId("txn-" + currentTxn.txnId())
-                                .state(JobState.SUCCEEDED.name())
-                                .data(
-                                        QueryResultDto.builder()
-                                                .columns(
-                                                        List.of(
-                                                                ColumnInfoDto.builder()
-                                                                        .name("txnId")
-                                                                        .type("BIGINT")
-                                                                        .build(),
-                                                                ColumnInfoDto.builder()
-                                                                        .name("commitTs")
-                                                                        .type("BIGINT")
-                                                                        .build()))
-                                                .rows(
-                                                        List.of(
-                                                                List.of(
-                                                                        currentTxn.txnId(),
-                                                                        commitTs)))
-                                                .rowCount(1)
-                                                .executionTimeMs(0L)
-                                                .truncated(false)
-                                                .build())
-                                .build());
-                log.info("COMMIT: txnId={} commitTs={}", currentTxn.txnId(), commitTs);
+            long commitTs;
+            if (result instanceof TxnResult.CommitOk committed) {
+                commitTs = committed.commitTs();
+            } else if (result instanceof TxnResult.AlreadyCommitted committed) {
+                commitTs = committed.commitTs();
             } else {
-                String reason = result.message();
-                log.warn(
-                        "COMMIT conflict: txnId={} reason={}, falling back to local clear",
-                        currentTxn.txnId(),
-                        reason);
-                // On distributed COMMIT conflict, degrades to local mode: clear session, return
-                // success.
-                // Each SQL is already atomic (FastPath), cross-statement atomicity is unavailable
-                // without executor.
-                sessionManager.clearTxnSession(ctx);
-                ctx.json(
-                        QueryResponseDto.builder()
-                                .jobId("txn-" + currentTxn.txnId())
-                                .state(JobState.SUCCEEDED.name())
-                                .data(
-                                        QueryResultDto.builder()
-                                                .columns(
-                                                        List.of(
-                                                                ColumnInfoDto.builder()
-                                                                        .name("txnId")
-                                                                        .type("BIGINT")
-                                                                        .build(),
-                                                                ColumnInfoDto.builder()
-                                                                        .name("mode")
-                                                                        .type("STRING")
-                                                                        .build()))
-                                                .rows(
-                                                        List.of(
-                                                                List.of(
-                                                                        currentTxn.txnId(),
-                                                                        "LOCAL_COMMITTED")))
-                                                .rowCount(1)
-                                                .executionTimeMs(0L)
-                                                .truncated(false)
-                                                .build())
-                                .build());
+                if (result instanceof TxnResult.CommitConflict conflict) {
+                    sessionManager.clearTxnSession(ctx);
+                    ctx.status(409)
+                            .json(
+                                    ErrorResponseDto.builder()
+                                            .code("TXN_CONFLICT")
+                                            .message(conflict.reason())
+                                            .build());
+                } else if (result instanceof TxnResult.AbortResult aborted) {
+                    sessionManager.clearTxnSession(ctx);
+                    ctx.status(422)
+                            .json(
+                                    ErrorResponseDto.builder()
+                                            .code("TXN_ABORTED")
+                                            .message(aborted.reason())
+                                            .build());
+                } else {
+                    respondTxnOutcomeUnknown(ctx, result.message());
+                }
+                return;
             }
+
+            sessionManager.clearTxnSession(ctx);
+            ctx.json(
+                    QueryResponseDto.builder()
+                            .jobId("txn-" + currentTxn.txnId())
+                            .state(JobState.SUCCEEDED.name())
+                            .data(
+                                    QueryResultDto.builder()
+                                            .columns(
+                                                    List.of(
+                                                            ColumnInfoDto.builder()
+                                                                    .name("txnId")
+                                                                    .type("BIGINT")
+                                                                    .build(),
+                                                            ColumnInfoDto.builder()
+                                                                    .name("commitTs")
+                                                                    .type("BIGINT")
+                                                                    .build()))
+                                            .rows(List.of(List.of(currentTxn.txnId(), commitTs)))
+                                            .rowCount(1)
+                                            .executionTimeMs(0L)
+                                            .truncated(false)
+                                            .build())
+                            .build());
+            log.info("COMMIT: txnId={} commitTs={}", currentTxn.txnId(), commitTs);
+        } catch (UnsupportedOperationException e) {
+            respondTxnOutcomeUnknown(ctx, e.getMessage());
         } catch (Exception e) {
             log.error("COMMIT failed for txnId={}", currentTxn.txnId(), e);
             ctx.status(500)
@@ -1303,6 +1296,10 @@ public class QueryRoutes {
 
         try {
             TxnResult result = backendClient.abortTxn(currentTxn.txnId());
+            if (!(result instanceof TxnResult.AbortResult)) {
+                respondTxnOutcomeUnknown(ctx, result.message());
+                return;
+            }
             sessionManager.clearTxnSession(ctx);
             ctx.json(
                     QueryResponseDto.builder()
@@ -1327,9 +1324,10 @@ public class QueryRoutes {
                                             .build())
                             .build());
             log.info("ROLLBACK: txnId={}", currentTxn.txnId());
+        } catch (UnsupportedOperationException e) {
+            respondTxnOutcomeUnknown(ctx, e.getMessage());
         } catch (Exception e) {
             log.error("ROLLBACK failed for txnId={}", currentTxn.txnId(), e);
-            sessionManager.clearTxnSession(ctx);
             ctx.status(500)
                     .json(
                             ErrorResponseDto.builder()
@@ -1337,6 +1335,15 @@ public class QueryRoutes {
                                     .message("Failed to rollback transaction: " + e.getMessage())
                                     .build());
         }
+    }
+
+    private void respondTxnOutcomeUnknown(Context ctx, String reason) {
+        ctx.status(503)
+                .json(
+                        ErrorResponseDto.builder()
+                                .code("TXN_OUTCOME_UNKNOWN")
+                                .message(reason)
+                                .build());
     }
 
     private IsolationLevel parseIsolationLevel(String sql) {

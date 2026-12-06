@@ -1,5 +1,8 @@
 package io.github.rawwise.backend.routing;
 
+import io.github.rawwise.metastore.Metastore;
+import io.github.rawwise.metastore.Precondition;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -9,6 +12,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public final class InMemoryShardRoutingTable implements ShardRoutingTable {
@@ -21,6 +25,105 @@ public final class InMemoryShardRoutingTable implements ShardRoutingTable {
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
     private final ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
     private final ReentrantReadWriteLock.WriteLock writeLock = lock.writeLock();
+
+    private final Metastore authority;
+    private AuthoritativeRouteVersion version;
+
+    public InMemoryShardRoutingTable() {
+        this(null, null);
+    }
+
+    private InMemoryShardRoutingTable(Metastore authority, AuthoritativeRouteVersion version) {
+        this.authority = authority;
+        this.version = version;
+    }
+
+    /** A null predecessor claims a new authority; takeover requires the exact prior version. */
+    public static InMemoryShardRoutingTable claim(
+            Metastore metastore, AuthoritativeRouteVersion predecessor) throws IOException {
+        var candidate = new AuthoritativeRouteVersion(java.util.UUID.randomUUID(), 0);
+        Precondition condition =
+                predecessor == null
+                        ? new Precondition.NotExists(AuthoritativeRouteVersion.key())
+                        : predecessor.condition();
+        boolean claimed;
+        try {
+            claimed = metastore.compareAndSwap(List.of(condition), List.of(candidate.mutation()));
+        } catch (IOException failure) {
+            try {
+                claimed =
+                        metastore
+                                .get(AuthoritativeRouteVersion.key())
+                                .filter(bytes -> java.util.Arrays.equals(bytes, candidate.bytes()))
+                                .isPresent();
+            } catch (IOException readFailure) {
+                failure.addSuppressed(readFailure);
+                throw failure;
+            }
+            if (!claimed) throw failure;
+        }
+        if (!claimed) throw new IllegalStateException("Route authority already changed");
+        return new InMemoryShardRoutingTable(metastore, candidate);
+    }
+
+    boolean usesAuthority(Metastore metastore) {
+        return authority != null && authority == metastore;
+    }
+
+    boolean hasAuthority() {
+        return authority != null;
+    }
+
+    public record VersionedRoutes(
+            AuthoritativeRouteVersion version, Map<ShardId, ShardLookupResult> routes) {}
+
+    VersionedRoutes versionedRoutes(Set<ShardId> shardIds) {
+        readLock.lock();
+        try {
+            if (version == null) throw new IllegalStateException("Route authority is unavailable");
+            return new VersionedRoutes(version, Map.copyOf(lookupBatch(shardIds)));
+        } finally {
+            readLock.unlock();
+        }
+    }
+
+    private void advanceVersion() {
+        if (authority == null) return;
+        if (version == null) throw new IllegalStateException("Route authority is unavailable");
+        var current = version;
+        var candidate = current.next();
+        // Fail closed, even if the server goes on to apply the timed-out CAS.
+        version = null;
+        try {
+            if (!authority.compareAndSwap(
+                    List.of(current.condition()), List.of(candidate.mutation()))) {
+                throw new IllegalStateException("Route authority changed");
+            }
+            version = candidate;
+        } catch (IOException e) {
+            throw new IllegalStateException("Route version update outcome is unknown", e);
+        }
+    }
+
+    // The publication must complete synchronously without calling back into route mutations.
+    boolean publishUnderAssignments(List<ShardAssignment> expected, Callable<Boolean> publication)
+            throws Exception {
+        readLock.lock();
+        try {
+            for (ShardAssignment assignment : expected) {
+                ShardLookupResult current = routings.get(assignment.shardId());
+                if (current == null
+                        || !current.assigned()
+                        || !assignment.equals(current.assignment())) {
+                    throw new IllegalStateException(
+                            "Batch shard routing changed: " + assignment.shardId());
+                }
+            }
+            return publication.call();
+        } finally {
+            readLock.unlock();
+        }
+    }
 
     @Override
     public ShardLookupResult lookup(ShardId shardId) {
@@ -91,16 +194,19 @@ public final class InMemoryShardRoutingTable implements ShardRoutingTable {
             if (registration.ready()) {
                 return;
             }
+            var ready = new LinkedHashMap<ShardId, ShardLookupResult>();
+            routings.forEach(
+                    (shardId, routing) -> {
+                        var assignment = routing.assignment();
+                        if (routing.status() == RoutingStatus.PENDING_READY
+                                && assignment != null
+                                && assignment.executorId().equals(executorId)) {
+                            ready.put(shardId, ShardLookupResult.assigned(assignment));
+                        }
+                    });
+            advanceVersion();
             executorToSlot.put(executorId, registration.asReady());
-            for (Map.Entry<ShardId, ShardLookupResult> entry : routings.entrySet()) {
-                ShardLookupResult routing = entry.getValue();
-                ShardAssignment assignment = routing.assignment();
-                if (routing.status() == RoutingStatus.PENDING_READY
-                        && assignment != null
-                        && assignment.executorId().equals(executorId)) {
-                    entry.setValue(ShardLookupResult.assigned(assignment));
-                }
-            }
+            routings.putAll(ready);
         } finally {
             writeLock.unlock();
         }
@@ -108,29 +214,7 @@ public final class InMemoryShardRoutingTable implements ShardRoutingTable {
 
     @Override
     public void unregisterExecutorAndReassign(String executorId) {
-        validateExecutorId(executorId);
-        writeLock.lock();
-        try {
-            if (!executorToSlot.containsKey(executorId)) {
-                return;
-            }
-
-            Set<ShardId> affectedShards =
-                    routings.values().stream()
-                            .map(ShardLookupResult::assignment)
-                            .filter(Objects::nonNull)
-                            .filter(assignment -> assignment.executorId().equals(executorId))
-                            .map(ShardAssignment::shardId)
-                            .collect(java.util.stream.Collectors.toSet());
-
-            removeExecutorMapping(executorId);
-
-            for (ShardId shardId : affectedShards) {
-                reassignShardUnderWriteLock(shardId, true);
-            }
-        } finally {
-            writeLock.unlock();
-        }
+        unregisterExecutorAndCollectAssignments(executorId);
     }
 
     @Override
@@ -149,16 +233,17 @@ public final class InMemoryShardRoutingTable implements ShardRoutingTable {
                             .filter(assignment -> assignment.executorId().equals(executorId))
                             .toList();
 
-            Set<ShardId> affectedShards =
+            var liveSlots = new LinkedHashMap<>(slotToExecutor);
+            liveSlots.remove(executorToSlot.get(executorId).nodeSlot());
+            var changes =
                     collectedAssignments.stream()
-                            .map(ShardAssignment::shardId)
-                            .collect(java.util.stream.Collectors.toSet());
-
+                            .map(
+                                    assignment ->
+                                            planReassignment(assignment.shardId(), true, liveSlots))
+                            .toList();
+            advanceVersion();
             removeExecutorMapping(executorId);
-
-            for (ShardId shardId : affectedShards) {
-                reassignShardUnderWriteLock(shardId, true);
-            }
+            changes.forEach(this::applyReassignment);
 
             return collectedAssignments;
         } finally {
@@ -177,9 +262,11 @@ public final class InMemoryShardRoutingTable implements ShardRoutingTable {
                 throw new IllegalStateException(
                         "Assignment epoch must advance for shard " + assignment.shardId());
             }
+            var resolved = resolveLookupResult(assignment);
+            advanceVersion();
             preferredSlots.put(assignment.shardId(), assignment.nodeSlot());
             maxEpochs.put(assignment.shardId(), assignment.epoch());
-            routings.put(assignment.shardId(), resolveLookupResult(assignment));
+            routings.put(assignment.shardId(), resolved);
         } finally {
             writeLock.unlock();
         }
@@ -291,6 +378,7 @@ public final class InMemoryShardRoutingTable implements ShardRoutingTable {
                     isExecutorReady(assignment.executorId())
                             ? ShardLookupResult.assigned(cleared)
                             : ShardLookupResult.pendingReady(cleared);
+            advanceVersion();
             routings.put(shardId, resolved);
             if (onCleared != null) {
                 onCleared.run();
@@ -328,8 +416,8 @@ public final class InMemoryShardRoutingTable implements ShardRoutingTable {
         }
     }
 
-    private NodeSlot selectFallbackSlot(ShardId shardId) {
-        List<NodeSlot> liveSlots = new ArrayList<>(slotToExecutor.keySet());
+    private NodeSlot selectFallbackSlot(ShardId shardId, Set<NodeSlot> slots) {
+        List<NodeSlot> liveSlots = new ArrayList<>(slots);
         liveSlots.sort(Comparator.naturalOrder());
         int index = Math.floorMod(shardId.value(), liveSlots.size());
         return liveSlots.get(index);
@@ -346,32 +434,42 @@ public final class InMemoryShardRoutingTable implements ShardRoutingTable {
         }
     }
 
+    private record Reassignment(ShardLookupResult routing, NodeSlot preferred) {}
+
     private void reassignShardUnderWriteLock(ShardId shardId, boolean recovering) {
-        ShardLookupResult currentRouting = routings.get(shardId);
-        ShardAssignment current = currentRouting == null ? null : currentRouting.assignment();
+        var change = planReassignment(shardId, recovering, slotToExecutor);
+        advanceVersion();
+        applyReassignment(change);
+    }
+
+    private Reassignment planReassignment(
+            ShardId shardId, boolean recovering, Map<NodeSlot, String> liveSlots) {
+        var current = routings.get(shardId);
         NodeSlot preferred = preferredSlots.get(shardId);
-        if (preferred == null && current != null) {
-            preferred = current.nodeSlot();
-            preferredSlots.put(shardId, preferred);
+        if (preferred == null && current != null && current.assignment() != null) {
+            preferred = current.assignment().nodeSlot();
         }
-        if (slotToExecutor.isEmpty()) {
-            routings.put(shardId, ShardLookupResult.reassigning(shardId));
-            return;
+        if (liveSlots.isEmpty()) {
+            return new Reassignment(ShardLookupResult.reassigning(shardId), preferred);
         }
         NodeSlot target =
-                preferred != null && slotToExecutor.containsKey(preferred)
+                preferred != null && liveSlots.containsKey(preferred)
                         ? preferred
-                        : selectFallbackSlot(shardId);
-        if (preferred == null) {
-            preferredSlots.put(shardId, target);
-        }
-        RoutingEpoch maxEpoch = maxEpochs.get(shardId);
-        RoutingEpoch nextEpoch = maxEpoch == null ? RoutingEpoch.initial() : maxEpoch.next();
-        ShardAssignment assignment =
-                new ShardAssignment(
-                        shardId, target, slotToExecutor.get(target), nextEpoch, recovering);
-        maxEpochs.put(shardId, nextEpoch);
-        routings.put(shardId, resolveLookupResult(assignment));
+                        : selectFallbackSlot(shardId, liveSlots.keySet());
+        var maxEpoch = maxEpochs.get(shardId);
+        var nextEpoch = maxEpoch == null ? RoutingEpoch.initial() : maxEpoch.next();
+        var assignment =
+                new ShardAssignment(shardId, target, liveSlots.get(target), nextEpoch, recovering);
+        return new Reassignment(
+                resolveLookupResult(assignment), preferred == null ? target : preferred);
+    }
+
+    private void applyReassignment(Reassignment change) {
+        var routing = change.routing();
+        var shard = routing.shardId();
+        if (change.preferred() != null) preferredSlots.put(shard, change.preferred());
+        if (routing.assignment() != null) maxEpochs.put(shard, routing.assignment().epoch());
+        routings.put(shard, routing);
     }
 
     private ShardLookupResult resolveLookupResult(ShardAssignment assignment) {
