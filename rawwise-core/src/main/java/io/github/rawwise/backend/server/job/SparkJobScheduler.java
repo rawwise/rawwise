@@ -707,14 +707,22 @@ public class SparkJobScheduler implements JobScheduler {
         try {
             if (!scheduler.awaitTermination(10, TimeUnit.SECONDS)) {
                 scheduler.shutdownNow();
+                if (!scheduler.awaitTermination(10, TimeUnit.SECONDS)) {
+                    queryExecutor.shutdownNow();
+                    throw new IllegalStateException("Job monitor termination unconfirmed");
+                }
             }
             if (!queryExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
                 queryExecutor.shutdownNow();
+                if (!queryExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Query executor termination unconfirmed");
+                }
             }
         } catch (InterruptedException e) {
             scheduler.shutdownNow();
             queryExecutor.shutdownNow();
             Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while draining background jobs", e);
         }
     }
 

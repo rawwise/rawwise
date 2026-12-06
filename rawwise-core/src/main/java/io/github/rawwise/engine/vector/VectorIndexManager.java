@@ -503,10 +503,6 @@ public class VectorIndexManager {
         volatile int dimension;
         volatile int graphDegree;
 
-        ManagedIndex(ShardInternalIndex index, int dimension) {
-            this(index, dimension, SMALL_GRAPH_DEGREE);
-        }
-
         ManagedIndex(ShardInternalIndex index, int dimension, int graphDegree) {
             this.index = index;
             this.dimension = dimension;

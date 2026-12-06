@@ -1,0 +1,18 @@
+#!/bin/sh
+# RawWise local guard: refuse direct pushes to main.
+# Enable once per clone: git config core.hooksPath .githooks
+# Bypass only when you intentionally need it: git push --no-verify
+
+protected="refs/heads/main"
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+    if [ "$remote_ref" = "$protected" ]; then
+        echo "ERROR: direct push to main is blocked by .githooks/pre-push." >&2
+        echo "       Create a branch and open a pull request instead:" >&2
+        echo "         git switch -c feat/your-change" >&2
+        echo "         git push -u origin HEAD" >&2
+        exit 1
+    fi
+done
+
+exit 0

@@ -68,15 +68,28 @@ public class EmbeddedBackend implements AutoCloseable {
     public static final String BACKEND_INPROC_NAME = "rawwise-embedded-backend";
     public static final String EXECUTOR_INPROC_NAME = "rawwise-embedded-executor";
 
-    private final SparkSession spark;
-    private final InMemorySessionStore sessionStore;
-    private final SparkJobScheduler scheduler;
-    private final Server grpcServer;
-    private final Server executorServer;
-    private final AxiomServiceImpl axiomService;
+    private SparkSession spark;
+    private InMemorySessionStore sessionStore;
+    private SparkJobScheduler scheduler;
+    private Server grpcServer;
+    private Server executorServer;
+    private AxiomServiceImpl axiomService;
     private final List<ManagedChannel> managedChannels = new ArrayList<>();
 
     public EmbeddedBackend(RawWiseConfig config) {
+        try {
+            initialize(config);
+        } catch (RuntimeException | Error failure) {
+            try {
+                close(false);
+            } catch (RuntimeException | Error cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
+    }
+
+    private void initialize(RawWiseConfig config) {
         StorageRegistry.registerDefaults();
         WriterFactoryBootstrap.registerAll();
 
@@ -152,13 +165,25 @@ public class EmbeddedBackend implements AutoCloseable {
                 var routingCoordinator = SparkRoutingBridge.requireCoordinator();
                 Map<String, ManagedChannel> executorChannelMap = new HashMap<>();
                 executorChannelMap.put("0", executorChannel);
-                serverTxnCoordinator =
-                        new DefaultServerTxnCoordinator(executorChannelMap, routingCoordinator, 30);
-                RawWiseDataSource.ServerTxnCoordinatorHolder.setCoordinator(serverTxnCoordinator);
+                io.github.rawwise.metastore.Metastore txnMetastore =
+                        io.github.rawwise.backend.shared.BackendSharedRegistry.getMetastore();
+                var coordinator =
+                        txnMetastore == null
+                                ? new DefaultServerTxnCoordinator(
+                                        executorChannelMap, routingCoordinator, 30)
+                                : new DefaultServerTxnCoordinator(
+                                        executorChannelMap,
+                                        routingCoordinator,
+                                        30,
+                                        new io.github.rawwise.engine.txn.ingest
+                                                .MetastoreCommitLedgerStore(txnMetastore),
+                                        new io.github.rawwise.engine.txn.ingest
+                                                .MetastoreGlobalCommitMarkerStore(txnMetastore));
+                coordinator.recoverOnStartup();
+                serverTxnCoordinator = coordinator;
             } catch (Exception e) {
-                log.warn(
-                        "Failed to initialize ServerTxnCoordinator in embedded mode: {}",
-                        e.getMessage());
+                throw new IllegalStateException(
+                        "Failed to initialize ServerTxnCoordinator in embedded mode", e);
             }
         }
 
@@ -194,16 +219,42 @@ public class EmbeddedBackend implements AutoCloseable {
 
         this.grpcServer = rawBuilder.build();
 
-        this.executorServer =
+        var executorBuilder =
                 InProcessServerBuilder.forName(EXECUTOR_INPROC_NAME)
                         .directExecutor()
-                        .addService(executorService)
-                        .build();
+                        .addService(executorService);
+        if (txnEngineConfig.getEngine() == TxnEngineConfig.Engine.PLAN_A) {
+            var txnService =
+                    io.github.rawwise.backend.shared.BackendSharedRegistry
+                            .getTxnCoordinatorService();
+            if (txnService == null) {
+                throw new IllegalStateException(
+                        "Embedded PLAN_A requires the Spark executor transaction service");
+            }
+            executorBuilder.addService(txnService);
+        }
+        this.executorServer = executorBuilder.build();
 
         txnEngineConfig.logStartupInfo();
+        if (serverTxnCoordinator != null) {
+            RawWiseDataSource.ServerTxnCoordinatorHolder.setCoordinator(serverTxnCoordinator);
+        }
     }
 
     public void start() throws Exception {
+        try {
+            startAndWire();
+        } catch (Exception | Error failure) {
+            try {
+                close();
+            } catch (Exception | Error cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
+    }
+
+    private void startAndWire() throws Exception {
         grpcServer.start();
         executorServer.start();
         scheduler.start();
@@ -354,42 +405,61 @@ public class EmbeddedBackend implements AutoCloseable {
 
     @Override
     public void close() {
+        close(true);
+    }
+
+    private void close(boolean closeStores) {
         log.info("Embedded Backend shutting down");
-        if (axiomService != null) {
-            axiomService.close();
-        }
         if (grpcServer != null) {
             grpcServer.shutdown();
             try {
                 if (!grpcServer.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS)) {
                     grpcServer.shutdownNow();
+                    if (!grpcServer.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS)) {
+                        log.error("Backend gRPC termination unconfirmed; preserving dependencies");
+                        return;
+                    }
                 }
             } catch (InterruptedException e) {
                 grpcServer.shutdownNow();
                 Thread.currentThread().interrupt();
+                log.error("Interrupted while draining backend gRPC; preserving dependencies", e);
+                return;
             }
+        }
+        if (scheduler != null) {
+            scheduler.shutdown();
         }
         if (executorServer != null) {
             executorServer.shutdown();
             try {
                 if (!executorServer.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS)) {
                     executorServer.shutdownNow();
+                    if (!executorServer.awaitTermination(
+                            10, java.util.concurrent.TimeUnit.SECONDS)) {
+                        log.error("Executor gRPC termination unconfirmed; preserving dependencies");
+                        return;
+                    }
                 }
             } catch (InterruptedException e) {
                 executorServer.shutdownNow();
                 Thread.currentThread().interrupt();
+                log.error("Interrupted while draining executor gRPC; preserving dependencies", e);
+                return;
             }
+        }
+        if (axiomService != null) {
+            axiomService.close();
         }
         for (ManagedChannel ch : managedChannels) {
             ch.shutdown();
         }
-        if (scheduler != null) {
-            scheduler.shutdown();
-        }
         if (spark != null) {
             spark.stop();
         }
-        io.github.rawwise.engine.storage.DynamicMmapStoreFactory.closeAll();
+        if (closeStores) {
+            io.github.rawwise.engine.storage.DynamicMmapStoreFactory.closeAll();
+        }
         log.info("Embedded Backend shutdown complete");
     }
 

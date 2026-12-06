@@ -183,7 +183,12 @@ public non-sealed class JVectorDiskIndex implements ShardInternalIndex {
             VectorFloat<?> vf = BuildScoreProvider.vts.createFloatVector(vector);
             vectors.add(vf);
             graphBuilder.addGraphNode(ord, vf);
-            keyToOrd.put(entryKey, ord);
+            Integer previousOrd = keyToOrd.put(entryKey, ord);
+            if (previousOrd != null) {
+                ordToKey.remove(previousOrd);
+                ordToLocation.remove(previousOrd);
+                ordToStorageRef.remove(previousOrd);
+            }
             ordToKey.put(ord, entryKey);
             ordToLocation.put(ord, VectorLocation.WARM);
             ordToStorageRef.put(ord, "lmdb-key-" + entryKey);
@@ -412,11 +417,10 @@ public non-sealed class JVectorDiskIndex implements ShardInternalIndex {
 
         try {
             loadMetadata(new DataInputStream(Files.newInputStream(metaPath)));
-            if (lmdbIoBackend != null) {
-                loadGraphFromLmdb();
-            } else {
-                loadGraphFromDisk(resolveIndexPath());
-            }
+            loadGraph(
+                    lmdbIoBackend != null
+                            ? lmdbIoBackend.createReaderSupplier()
+                            : ReaderSupplierFactory.open(resolveIndexPath()));
             initialized = true;
             dirty = false;
             log.info(
@@ -474,18 +478,18 @@ public non-sealed class JVectorDiskIndex implements ShardInternalIndex {
         }
     }
 
-    private void loadGraphFromDisk(Path graphPath) throws IOException {
-        ReaderSupplier rs = ReaderSupplierFactory.open(graphPath);
+    private void loadGraph(ReaderSupplier readerSupplier) throws IOException {
         try {
-            cachedOnDiskIndex = OnDiskGraphIndex.load(rs);
-            cachedReaderSupplier = rs;
-
-            OnDiskGraphIndex.View view = cachedOnDiskIndex.getView();
-            int numVectors = keyToOrd.size();
-            for (int i = 0; i < numVectors; i++) {
-                VectorFloat<?> vf = view.getVector(i);
-                if (vf != null) {
-                    vectors.add(vf);
+            cachedReaderSupplier = readerSupplier;
+            cachedOnDiskIndex = OnDiskGraphIndex.load(readerSupplier);
+            // Replaced and deleted keys leave physical graph nodes behind.
+            int numVectors = Math.toIntExact(nextOrdinal.get());
+            if (numVectors < 0 || numVectors > cachedOnDiskIndex.getIdUpperBound()) {
+                throw new IOException("Persisted vector ordinals exceed the graph bounds");
+            }
+            try (var view = cachedOnDiskIndex.getView()) {
+                for (int i = 0; i < numVectors; i++) {
+                    vectors.add(view.getVector(i));
                 }
             }
 
@@ -503,64 +507,11 @@ public non-sealed class JVectorDiskIndex implements ShardInternalIndex {
                             1.0f,
                             true);
             for (int i = 0; i < numVectors; i++) {
-                if (i < vectors.size()) {
-                    graphBuilder.addGraphNode(i, vectors.get(i));
-                }
+                graphBuilder.addGraphNode(i, vectors.get(i));
             }
         } catch (Exception e) {
-            if (cachedReaderSupplier != null) {
-                try {
-                    cachedReaderSupplier.close();
-                } catch (Exception ex) {
-                }
-                cachedReaderSupplier = null;
-            }
-            cachedOnDiskIndex = null;
-            throw new IOException("Failed to load graph from disk", e);
-        }
-    }
-
-    private void loadGraphFromLmdb() throws IOException {
-        LmdbReaderSupplier rs = lmdbIoBackend.createReaderSupplier();
-        try {
-            cachedOnDiskIndex = OnDiskGraphIndex.load(rs);
-            cachedReaderSupplier = rs;
-
-            OnDiskGraphIndex.View view = cachedOnDiskIndex.getView();
-            int numVectors = keyToOrd.size();
-            for (int i = 0; i < numVectors; i++) {
-                VectorFloat<?> vf = view.getVector(i);
-                if (vf != null) {
-                    vectors.add(vf);
-                }
-            }
-
-            this.ravv = new ListRandomAccessVectorValues(this.vectors, config.dimension());
-            this.scoreProvider =
-                    BuildScoreProvider.randomAccessScoreProvider(
-                            ravv, VectorSimilarityFunction.COSINE);
-            this.graphBuilder =
-                    new GraphIndexBuilder(
-                            scoreProvider,
-                            config.graphDegree(),
-                            config.graphDegree() * 2,
-                            config.graphDegree() * 2,
-                            1.0f,
-                            1.0f,
-                            true);
-            for (int i = 0; i < numVectors; i++) {
-                if (i < vectors.size()) {
-                    graphBuilder.addGraphNode(i, vectors.get(i));
-                }
-            }
-        } catch (Exception e) {
-            try {
-                rs.close();
-            } catch (Exception ex) {
-            }
-            cachedOnDiskIndex = null;
-            cachedReaderSupplier = null;
-            throw new IOException("Failed to load graph from LMDB", e);
+            invalidateCache();
+            throw new IOException("Failed to load persisted vector graph", e);
         }
     }
 

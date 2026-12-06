@@ -4,6 +4,7 @@ import io.github.rawwise.engine.txn.ingest.CommitLedger;
 import io.github.rawwise.engine.txn.ingest.CommitLedgerStore;
 import java.io.IOException;
 import java.util.List;
+import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -25,6 +26,10 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class BatchRecoveryExecutor {
 
+    // WriterIdentity used the default locale when lowercasing FLINK.
+    private static final Pattern FLINK_BATCH_ID =
+            Pattern.compile("(fl[i\u0131]nk-.+)-ckpt(-?[0-9]+)-attempt(-?[0-9]+)", Pattern.DOTALL);
+
     private final DefaultServerTxnCoordinator coordinator;
     private final CommitLedgerStore commitLedgerStore;
 
@@ -35,7 +40,7 @@ public class BatchRecoveryExecutor {
     }
 
     /**
-     * Scan all incomplete CommitLedgers and execute recovery.
+     * Scan incomplete Backend CommitLedgers and execute recovery.
      *
      * @return recovery result summary (success count, failure count, skip count)
      */
@@ -71,6 +76,8 @@ public class BatchRecoveryExecutor {
         int skipped = 0;
 
         for (CommitLedger ledger : incompleteBatches) {
+            if (isFlinkCheckpoint(ledger)) continue;
+
             String idempotencyKey = ledger.idempotencyKey();
             try {
                 RecoveryDecision decision = coordinator.recoverBatch(idempotencyKey);
@@ -114,6 +121,14 @@ public class BatchRecoveryExecutor {
                 failed,
                 skipped);
         return new RecoverySummary(recovered, failed, skipped);
+    }
+
+    private static boolean isFlinkCheckpoint(CommitLedger ledger) {
+        // Check both persisted keys. A Backend caller can choose a Flink-looking batch ID.
+        var batch = FLINK_BATCH_ID.matcher(ledger.batchId());
+        return batch.matches()
+                && ledger.idempotencyKey()
+                        .equals(batch.group(1) + "-" + batch.group(2) + "-" + batch.group(3));
     }
 
     public record RecoverySummary(int recovered, int failed, int skipped) {
