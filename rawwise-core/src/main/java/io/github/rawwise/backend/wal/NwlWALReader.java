@@ -4,6 +4,8 @@ import io.github.rawwise.engine.storage.metrics.ReaderErrorType;
 import io.github.rawwise.engine.storage.metrics.ReaderMetrics;
 import io.github.rawwise.engine.storage.reader.AbstractReader;
 import io.github.rawwise.engine.storage.spi.Storage;
+import java.io.DataInput;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
@@ -36,16 +38,28 @@ public class NwlWALReader extends AbstractReader implements WALReader {
 
     private final String basePath;
     private final Configuration hadoopConfig;
+    private final boolean strict;
 
     public NwlWALReader(String basePath, Configuration hadoopConfig) {
+        this(basePath, hadoopConfig, false);
+    }
+
+    public NwlWALReader(String basePath, Configuration hadoopConfig, boolean strict) {
         this.basePath = basePath;
         this.hadoopConfig = hadoopConfig;
+        this.strict = strict;
     }
 
     public NwlWALReader(String basePath, Configuration hadoopConfig, ReaderMetrics metrics) {
+        this(basePath, hadoopConfig, metrics, false);
+    }
+
+    public NwlWALReader(
+            String basePath, Configuration hadoopConfig, ReaderMetrics metrics, boolean strict) {
         super(metrics);
         this.basePath = basePath;
         this.hadoopConfig = hadoopConfig;
+        this.strict = strict;
     }
 
     @Override
@@ -170,9 +184,70 @@ public class NwlWALReader extends AbstractReader implements WALReader {
         return true;
     }
 
+    private boolean forEachNWLFileStrict(
+            DataInput in, String file, RecordPredicate<WALRecord> predicate) throws IOException {
+        byte[] magic = new byte[4];
+        in.readFully(magic);
+        if (!java.util.Arrays.equals(magic, EXPECTED_MAGIC)) {
+            throw new IOException("Invalid magic in NWL file: " + file);
+        }
+        in.readInt();
+        int headerLength = in.readInt();
+        if (headerLength < 0 || headerLength > MAX_HEADER_LENGTH) {
+            throw new IOException(
+                    "Invalid NWL header length: " + headerLength + " in file " + file);
+        }
+        byte[] header = new byte[headerLength];
+        in.readFully(header);
+        int headerCrc = in.readInt();
+        CRC32 crc32 = new CRC32();
+        crc32.update(header);
+        if (headerCrc != (int) crc32.getValue()) {
+            throw new IOException("Header CRC32 mismatch in NWL file: " + file);
+        }
+
+        while (true) {
+            int firstByte;
+            try {
+                firstByte = in.readUnsignedByte();
+            } catch (EOFException e) {
+                return true;
+            }
+            int payloadSize =
+                    (firstByte << 24)
+                            | (in.readUnsignedByte() << 16)
+                            | (in.readUnsignedByte() << 8)
+                            | in.readUnsignedByte();
+            if (payloadSize <= 0 || payloadSize > MAX_PAYLOAD_SIZE) {
+                throw new IOException(
+                        "Invalid NWL payload size: " + payloadSize + " in file " + file);
+            }
+            byte[] payload = new byte[payloadSize];
+            in.readFully(payload);
+            int storedCrc = in.readInt();
+            crc32.reset();
+            crc32.update(payload);
+            if (storedCrc != (int) crc32.getValue()) {
+                throw new IOException("Record CRC32 mismatch in NWL file: " + file);
+            }
+            WALRecord record;
+            try {
+                record = deserializeRecord(payload);
+            } catch (RuntimeException e) {
+                throw new IOException("Failed to deserialize NWL record in file: " + file, e);
+            }
+            if (!predicate.test(record)) {
+                return false;
+            }
+        }
+    }
+
     private boolean forEachNWLFileHdfs(
             Path hdfsPath, FileSystem fs, RecordPredicate<WALRecord> predicate) throws IOException {
         try (var in = fs.open(hdfsPath)) {
+            if (strict) {
+                return forEachNWLFileStrict(in, hdfsPath.toString(), predicate);
+            }
             byte[] magic = new byte[4];
             if (in.read(magic) < 4) {
                 log.warn("Cannot read magic from NWL file: {}", hdfsPath);
@@ -255,6 +330,9 @@ public class NwlWALReader extends AbstractReader implements WALReader {
         try (RandomAccessFile raf = new RandomAccessFile(localPath.toFile(), "r");
                 var channel = raf.getChannel()) {
 
+            if (strict) {
+                return forEachNWLFileStrict(raf, localPath.toString(), predicate);
+            }
             ByteBuffer magicBuf = ByteBuffer.allocate(4);
             if (channel.read(magicBuf) < 4) {
                 log.warn("Cannot read magic from NWL file: {}", localPath);
@@ -353,6 +431,9 @@ public class NwlWALReader extends AbstractReader implements WALReader {
                 }
             }
         } catch (Exception e) {
+            if (strict) {
+                throw new IOException("Failed to read Parquet WAL file: " + parquetPath, e);
+            }
             log.warn("Failed to read Parquet WAL file: {}", parquetPath, e);
         }
         return true;
@@ -372,6 +453,9 @@ public class NwlWALReader extends AbstractReader implements WALReader {
                 }
             }
         } catch (Exception e) {
+            if (strict) {
+                throw new IOException("Failed to read Parquet WAL file: " + localPath, e);
+            }
             log.warn("Failed to read Parquet WAL file: {}", localPath, e);
         }
         return true;
@@ -415,7 +499,7 @@ public class NwlWALReader extends AbstractReader implements WALReader {
         return value.toString().getBytes();
     }
 
-    private List<WALRecord> filterUnflushed(List<WALRecord> allRecords) {
+    public static List<WALRecord> filterUnflushed(List<WALRecord> allRecords) {
         long lastSyncSequence = -1;
         for (WALRecord record : allRecords) {
             if ("SYNC_MARKER".equals(record.marker())) {
@@ -424,13 +508,21 @@ public class NwlWALReader extends AbstractReader implements WALReader {
         }
 
         if (lastSyncSequence == -1) {
-            return allRecords.stream().filter(r -> !"SYNC_MARKER".equals(r.marker())).toList();
+            return allRecords.stream()
+                    .filter(
+                            r ->
+                                    !"SYNC_MARKER".equals(r.marker())
+                                            && !WALRecord.BATCH_SHARD_STAGE.equals(r.marker()))
+                    .toList();
         }
 
         final long syncSeq = lastSyncSequence;
         return allRecords.stream()
                 .filter(r -> r.sequence() > syncSeq)
-                .filter(r -> !"SYNC_MARKER".equals(r.marker()))
+                .filter(
+                        r ->
+                                !"SYNC_MARKER".equals(r.marker())
+                                        && !WALRecord.BATCH_SHARD_STAGE.equals(r.marker()))
                 .toList();
     }
 

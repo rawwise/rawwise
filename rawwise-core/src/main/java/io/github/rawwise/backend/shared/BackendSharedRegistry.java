@@ -42,6 +42,24 @@ public final class BackendSharedRegistry {
     @Getter private static volatile KnowledgeStore knowledgeStore;
     @Getter private static volatile Metastore metastore;
 
+    @Getter
+    private static volatile io.github.rawwise.backend.executor.service.TxnCoordinatorGrpcService
+            txnCoordinatorService;
+
+    public static synchronized void setTxnCoordinatorService(
+            io.github.rawwise.backend.executor.service.TxnCoordinatorGrpcService service) {
+        txnCoordinatorService = service;
+    }
+
+    public static synchronized boolean clearTxnCoordinatorService(
+            io.github.rawwise.backend.executor.service.TxnCoordinatorGrpcService expected) {
+        if (txnCoordinatorService != expected) {
+            return false;
+        }
+        txnCoordinatorService = null;
+        return true;
+    }
+
     private BackendSharedRegistry() {}
 
     public static void setGraphQuery(GraphQuery gq) {
@@ -72,10 +90,11 @@ public final class BackendSharedRegistry {
                 ms == null ? "null" : ms.getClass().getSimpleName());
     }
 
-    public static void reset() {
+    public static synchronized void reset() {
         graphQuery = null;
         summarizationService = null;
         knowledgeStore = null;
         metastore = null;
+        txnCoordinatorService = null;
     }
 }

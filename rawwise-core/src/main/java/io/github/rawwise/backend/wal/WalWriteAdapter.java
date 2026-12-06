@@ -108,27 +108,34 @@ public class WalWriteAdapter {
     public Write.Result executeWithWalGuard(
             WriteBuilder builder, String tableIdentifier, Supplier<Write.Result> lmdbWrite) {
         if (durabilityLevel.isWalRequired()) {
-            if (wal != null && wal.getConsumer() != null && wal.getConsumer().isHdfsUnavailable()) {
+            if (wal == null) {
+                throw new DurabilityViolationException(
+                        "WAL required but missing for table " + tableIdentifier);
+            }
+            byte[] walData = extractWalData(builder, tableIdentifier);
+            if (walData.length == 0) {
+                throw new DurabilityViolationException(
+                        "WAL serialization unsupported for write to table " + tableIdentifier);
+            }
+            if (wal.getConsumer() != null && wal.getConsumer().isHdfsUnavailable()) {
                 if (failurePolicy == FailurePolicy.REJECT) {
                     throw new DurabilityViolationException(
                             "WAL unavailable (HDFS down), rejecting write per failure-policy=REJECT");
                 }
                 return lmdbWrite.get();
             }
-            byte[] walData = extractWalData(builder, tableIdentifier);
-            if (walData.length > 0 && wal != null) {
-                return executeWithDisruptorWal(tableIdentifier, walData, lmdbWrite);
-            }
+            return executeWithDisruptorWal(tableIdentifier, walData, lmdbWrite);
         }
         return lmdbWrite.get();
     }
 
     private Write.Result executeWithDisruptorWal(
             String tableIdentifier, byte[] walData, Supplier<Write.Result> lmdbWrite) {
+        long writeId = java.util.UUID.randomUUID().getMostSignificantBits() & Long.MAX_VALUE;
         try {
             WALRecord walRecord =
                     new DefaultWALRecord(
-                            -1, walData, System.nanoTime(), -1L, tableIdentifier, "DATA");
+                            -1, walData, System.nanoTime(), writeId, tableIdentifier, "DATA");
             if (groupCommitEnabled) {
                 wal.appendWithGroupCommit(walRecord);
             } else {
@@ -147,25 +154,37 @@ public class WalWriteAdapter {
             throw new DynamicMmapStore.RecoverableWriteException(
                     "WAL append failed for table " + tableIdentifier + ", rejecting write");
         }
-        Write.Result result = lmdbWrite.get();
-        // When LMDB write fails, write an ABORT record to WAL to mark the previous DATA record as
-        // invalid.
-        // The recovery process can skip the corresponding DATA record via the ABORT type, avoiding
-        // replay of invalid writes.
-        if (!result.success()) {
+        Write.Result result;
+        try {
+            result = lmdbWrite.get();
+        } catch (RuntimeException failure) {
             try {
-                WALRecord abortRecord =
-                        new DefaultWALRecord(
-                                -1, new byte[0], System.nanoTime(), -1L, tableIdentifier, "ABORT");
-                wal.append(abortRecord, false);
-                log.warn(
-                        "LMDB write failed for table {}, WAL ABORT record written. Result: {}",
-                        tableIdentifier,
-                        result.message());
-            } catch (Exception e) {
-                log.warn("Failed to write WAL ABORT record for table {}", tableIdentifier, e);
+                appendAbort(tableIdentifier, writeId);
+            } catch (RuntimeException abortFailure) {
+                abortFailure.addSuppressed(failure);
+                throw abortFailure;
             }
+            throw failure;
+        }
+        if (!result.success()) {
+            appendAbort(tableIdentifier, writeId);
         }
         return result;
+    }
+
+    private void appendAbort(String tableIdentifier, long writeId) {
+        try {
+            wal.append(
+                    new DefaultWALRecord(
+                            -1, new byte[0], System.nanoTime(), writeId, tableIdentifier, "ABORT"),
+                    true);
+        } catch (RuntimeException e) {
+            walFailedCount.incrementAndGet();
+            throw new DurabilityViolationException(
+                    "WAL ABORT could not be confirmed for "
+                            + tableIdentifier
+                            + "; write outcome is uncertain: "
+                            + e.getMessage());
+        }
     }
 }

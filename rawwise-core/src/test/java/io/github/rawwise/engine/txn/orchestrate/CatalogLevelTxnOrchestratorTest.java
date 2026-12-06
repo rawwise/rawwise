@@ -117,7 +117,7 @@ class CatalogLevelTxnOrchestratorTest {
                 new CatalogLevelTxnOrchestrator.CatalogResources(CATALOG, DATABASE, tables);
 
         WAL wal = null;
-        TxnEngineConfig config = new TxnEngineConfig(TxnEngineConfig.Engine.PLAN_A);
+        TxnEngineConfig config = TxnEngineConfig.planAWithWalMode(TxnEngineConfig.WalMode.NONE);
         orchestrator = TxnOrchestratorFactory.createCatalogLevel(config, metastore, wal, resources);
     }
 
@@ -143,6 +143,57 @@ class CatalogLevelTxnOrchestratorTest {
             LmdbInstance.cleanupCurrentThreadDirectBuffers();
         } catch (Exception ignored) {
         }
+    }
+
+    @Test
+    void rejectedCrossTableWritePreservesCommittedValueAfterReopen() throws Exception {
+        byte[] key = "same-key".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] old = "committed".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        TxnContext seed = orchestrator.begin(Set.of(T2), IsolationLevel.READ_COMMITTED);
+        orchestrator.recordWrite(seed, T2, key, old, 0);
+        assertThat(orchestrator.commit(seed)).isInstanceOf(TxnResult.CommitOk.class);
+        String instanceId = lmdbT2.instanceId();
+        LmdbInstance failedTable = org.mockito.Mockito.mock(LmdbInstance.class);
+        org.mockito.Mockito.when(
+                        failedTable.batchPutWithMarker(
+                                org.mockito.ArgumentMatchers.any(),
+                                        org.mockito.ArgumentMatchers.any(),
+                                org.mockito.ArgumentMatchers.any(),
+                                        org.mockito.ArgumentMatchers.any()))
+                .thenReturn(new LmdbInstance.BatchPutResult(0, LmdbInstance.PutStatus.MAP_FULL));
+        Map<String, CatalogLevelTxnOrchestrator.TableResource> tables = new LinkedHashMap<>();
+        tables.put(
+                T2,
+                new CatalogLevelTxnOrchestrator.TableResource(
+                        T2,
+                        lmdbT2,
+                        new ShardVersionTracker(
+                                0, new AtomicLongClock(0), RecordHeaderProbe.NOOP)));
+        tables.put(
+                T1,
+                new CatalogLevelTxnOrchestrator.TableResource(
+                        T1,
+                        failedTable,
+                        new ShardVersionTracker(
+                                1, new AtomicLongClock(0), RecordHeaderProbe.NOOP)));
+        var failing =
+                TxnOrchestratorFactory.createCatalogLevel(
+                        TxnEngineConfig.planAWithWalMode(TxnEngineConfig.WalMode.NONE),
+                        metastore,
+                        null,
+                        new CatalogLevelTxnOrchestrator.CatalogResources(
+                                CATALOG, DATABASE, tables));
+        TxnContext tx = failing.begin(Set.of(T1, T2), IsolationLevel.READ_COMMITTED);
+        failing.recordWrite(
+                tx, T1, key, "pending".getBytes(java.nio.charset.StandardCharsets.UTF_8), 0);
+        failing.recordWrite(
+                tx, T2, key, "pending".getBytes(java.nio.charset.StandardCharsets.UTF_8), 0);
+        assertThat(failing.commit(tx)).isInstanceOf(TxnResult.AbortResult.class);
+        org.mockito.Mockito.verifyNoInteractions(failedTable);
+        assertThat(lmdbT2.get(key)).containsExactly(old);
+        lmdbT2.close();
+        lmdbT2 = new LmdbInstance(instanceId, runDir, 64L * 1024 * 1024, 4);
+        assertThat(lmdbT2.get(key)).containsExactly(old);
     }
 
     @Test
@@ -229,7 +280,7 @@ class CatalogLevelTxnOrchestratorTest {
 
     @Test
     @org.junit.jupiter.api.Order(1)
-    @DisplayName("B2 S1: cross-table transaction commit aftertwo LMDB all written commit marker")
+    @DisplayName("Cross-table writes are rejected before data or markers become visible")
     void testCrossTableCommitWritesMarkersToBothLmdb() {
         TxnContext ctx = orchestrator.begin(Set.of(T1, T2), IsolationLevel.READ_COMMITTED);
         long txnId = ctx.txnId();
@@ -239,21 +290,17 @@ class CatalogLevelTxnOrchestratorTest {
         orchestrator.recordWrite(ctx, T2, bytes("k_t2"), bytes("v_t2"), 0L);
 
         TxnResult result = orchestrator.commit(ctx);
-        assertThat(result).isInstanceOf(TxnResult.CommitOk.class);
+        assertThat(result).isInstanceOf(TxnResult.AbortResult.class);
 
-        // verifytwo LMDB all written commit marker
+        // Rejection must not create data or commit evidence.
         byte[] markerKey =
                 ("__commit_marker__:" + txnId).getBytes(java.nio.charset.StandardCharsets.UTF_8);
         byte[] markerInT1 = lmdbT1.get(markerKey);
         byte[] markerInT2 = lmdbT2.get(markerKey);
-        assertThat(markerInT1).as("T1 marker").isNotNull().isNotEmpty();
-        assertThat(markerInT2).as("T2 marker").isNotNull().isNotEmpty();
-        assertThat(markerInT1[0]).isEqualTo((byte) 1);
-        assertThat(markerInT2[0]).isEqualTo((byte) 1);
-
-        // verifyuserdata of corresponding LMDB(primaryTableId dispatch)
-        assertThat(lmdbT1.get(bytes("k_t1"))).isEqualTo(bytes("v_t1"));
-        assertThat(lmdbT2.get(bytes("k_t2"))).isEqualTo(bytes("v_t2"));
+        assertThat(markerInT1).as("T1 marker").isNull();
+        assertThat(markerInT2).as("T2 marker").isNull();
+        assertThat(lmdbT1.get(bytes("k_t1"))).isNull();
+        assertThat(lmdbT2.get(bytes("k_t2"))).isNull();
         // verify: T1 has T2 of key
         assertThat(lmdbT1.get(bytes("k_t2"))).isNull();
         assertThat(lmdbT2.get(bytes("k_t1"))).isNull();
@@ -289,11 +336,11 @@ class CatalogLevelTxnOrchestratorTest {
         orchestrator.recordWrite(ctx, T2, bytes("t2_k1"), bytes("t2_v1"), 0L);
 
         TxnResult result = orchestrator.commit(ctx);
-        assertThat(result).isInstanceOf(TxnResult.CommitOk.class);
+        assertThat(result).isInstanceOf(TxnResult.AbortResult.class);
 
-        assertThat(lmdbT1.get(bytes("t1_k1"))).isEqualTo(bytes("t1_v1"));
-        assertThat(lmdbT1.get(bytes("t1_k2"))).isEqualTo(bytes("t1_v2"));
-        assertThat(lmdbT2.get(bytes("t2_k1"))).isEqualTo(bytes("t2_v1"));
+        assertThat(lmdbT1.get(bytes("t1_k1"))).isNull();
+        assertThat(lmdbT1.get(bytes("t1_k2"))).isNull();
+        assertThat(lmdbT2.get(bytes("t2_k1"))).isNull();
     }
 
     private static byte[] bytes(String s) {

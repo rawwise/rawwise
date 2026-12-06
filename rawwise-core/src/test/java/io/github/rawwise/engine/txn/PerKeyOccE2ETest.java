@@ -48,7 +48,7 @@ class PerKeyOccE2ETest {
         OccConfig occConfig = new OccConfig(true);
         TxnOrchestrator orch =
                 TxnOrchestratorFactory.create(
-                        TxnEngineConfig.planA(),
+                        TxnEngineConfig.planAWithWalMode(TxnEngineConfig.WalMode.NONE),
                         metastore,
                         lmdbInstance,
                         CATALOG,
@@ -156,7 +156,7 @@ class PerKeyOccE2ETest {
         OccConfig disabledConfig = new OccConfig(false);
         TxnOrchestrator orch =
                 TxnOrchestratorFactory.create(
-                        TxnEngineConfig.planA(),
+                        TxnEngineConfig.planAWithWalMode(TxnEngineConfig.WalMode.NONE),
                         metastore,
                         lmdbInstance,
                         CATALOG,

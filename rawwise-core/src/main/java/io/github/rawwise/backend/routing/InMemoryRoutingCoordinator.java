@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.regex.Pattern;
@@ -103,6 +104,35 @@ public final class InMemoryRoutingCoordinator implements RoutingCoordinator {
                 log.error("Recovery task dispatcher failed after executor {} down", executorId, e);
             }
         }
+    }
+
+    public boolean supportsLocalAssignmentFence() {
+        return routingTable instanceof InMemoryShardRoutingTable table && !table.hasAuthority();
+    }
+
+    public boolean hasRouteAuthority() {
+        return routingTable instanceof InMemoryShardRoutingTable table && table.hasAuthority();
+    }
+
+    public boolean usesRouteAuthority(io.github.rawwise.metastore.Metastore metastore) {
+        return routingTable instanceof InMemoryShardRoutingTable table
+                && table.usesAuthority(metastore);
+    }
+
+    public InMemoryShardRoutingTable.VersionedRoutes lookupVersionedOwners(Set<ShardId> shardIds) {
+        if (routingTable instanceof InMemoryShardRoutingTable table && table.hasAuthority()) {
+            lookupOwners(shardIds);
+            return table.versionedRoutes(shardIds);
+        }
+        throw new IllegalStateException("Route authority is unavailable");
+    }
+
+    public boolean publishUnderLocalAssignments(
+            List<ShardAssignment> expected, Callable<Boolean> publication) throws Exception {
+        if (routingTable instanceof InMemoryShardRoutingTable table) {
+            return table.publishUnderAssignments(expected, publication);
+        }
+        throw new IllegalStateException("Local routing fence is unavailable");
     }
 
     @Override

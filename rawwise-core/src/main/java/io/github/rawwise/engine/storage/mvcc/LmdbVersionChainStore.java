@@ -229,7 +229,11 @@ public final class LmdbVersionChainStore implements AutoCloseable {
             while (insertPos < chain.size() && chain.get(insertPos).commitTs() > commitTs) {
                 insertPos++;
             }
-            chain.add(insertPos, newEntry);
+            if (insertPos < chain.size() && chain.get(insertPos).commitTs() == commitTs) {
+                chain.set(insertPos, newEntry);
+            } else {
+                chain.add(insertPos, newEntry);
+            }
 
             // R6 fix: cap versions per chain to prevent unbounded LMDB growth
             if (chain.size() > MAX_VERSIONS_PER_CHAIN) {

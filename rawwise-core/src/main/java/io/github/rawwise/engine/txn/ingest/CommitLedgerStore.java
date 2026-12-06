@@ -79,6 +79,10 @@ public interface CommitLedgerStore {
      */
     CommitLedger updateState(String idempotencyKey, BatchState newState) throws IOException;
 
+    /** Finalize the ledger and persist the authoritative commit identity in the same CAS. */
+    CommitLedger completeCommit(String idempotencyKey, long txnId, long commitTs)
+            throws IOException;
+
     /**
      * List all incomplete (non-terminal) CommitLedgers.
      *

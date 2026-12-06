@@ -11,30 +11,64 @@ option java_multiple_files = true;
 message BeginTxnRequest {
     repeated string table_ids = 1;
     string isolation_level = 2;
+    bool enable_recovery = 3;
+    // Set only by the coordinator on the executor hop.
+    string executor_recovery_id = 4;
 }
 
 message BeginTxnResponse {
     int64 txn_id = 1;
     map<string, string> node_assignments = 2;
+    string recovery_id = 3;
 }
 
 message CommitTxnRequest {
     int64 txn_id = 1;
+    string recovery_id = 2;
+}
+
+enum TxnOutcome {
+    TXN_OUTCOME_UNSPECIFIED = 0;
+    TXN_OUTCOME_COMMITTED = 1;
+    TXN_OUTCOME_OCC_CONFLICT = 2;
+    TXN_OUTCOME_ABORTED = 3;
+    TXN_OUTCOME_UNKNOWN = 4;
 }
 
 message CommitTxnResponse {
     bool success = 1;
     int64 commit_ts = 2;
     string conflict_reason = 3;
+    TxnOutcome outcome = 4;
 }
 
 message AbortTxnRequest {
     int64 txn_id = 1;
+    string recovery_id = 2;
+}
+
+message TxnRecoveryCapabilityRequest {}
+
+message TxnRecoveryCapabilityResponse {
+    bool supported = 1;
+}
+
+message QueryTxnOutcomeRequest {
+    string recovery_id = 1;
+}
+
+message QueryTxnOutcomeResponse {
+    TxnOutcome outcome = 1;
+    int64 commit_ts = 2;
+    int64 txn_id = 3;
+    string reason = 4;
 }
 
 message AbortTxnResponse {
     bool success = 1;
     string reason = 2;
+    TxnOutcome outcome = 3;
+    int64 commit_ts = 4;
 }
 
 // ================== Ingestion Batch Messages ==================
@@ -83,15 +117,43 @@ message QueryBatchStatusResponse {
     string description = 3;
 }
 
+message BatchShardIdentity {
+    string table_id = 1;
+    string batch_id = 2;
+    int32 shard_id = 3;
+    int64 routing_epoch = 4;
+    string routing_generation = 5;
+}
+
+message BatchShardRow {
+    bytes key = 1;
+    bytes value = 2;
+}
+
+message StageBatchShardRequest {
+    BatchShardIdentity shard = 1;
+    repeated BatchShardRow rows = 2;
+}
+
+message BatchShardStage {
+    BatchShardIdentity shard = 1;
+    string instance_id = 2;
+    bytes write_set_digest = 3;
+}
+
 // ================== Service Definition ==================
 
 service TxnCoordinatorService {
     rpc BeginTxn(BeginTxnRequest) returns (BeginTxnResponse);
     rpc CommitTxn(CommitTxnRequest) returns (CommitTxnResponse);
     rpc AbortTxn(AbortTxnRequest) returns (AbortTxnResponse);
+    rpc QueryTxnOutcome(QueryTxnOutcomeRequest) returns (QueryTxnOutcomeResponse);
+    rpc GetTxnRecoveryCapability(TxnRecoveryCapabilityRequest) returns (TxnRecoveryCapabilityResponse);
 
     rpc BeginBatch(BeginBatchRequest) returns (BeginBatchResponse);
     rpc CommitBatch(CommitBatchRequest) returns (CommitBatchResponse);
     rpc AbortBatch(AbortBatchRequest) returns (AbortBatchResponse);
     rpc QueryBatchStatus(QueryBatchStatusRequest) returns (QueryBatchStatusResponse);
+    rpc StageBatchShard(StageBatchShardRequest) returns (BatchShardStage);
+    rpc QueryBatchShardStage(BatchShardIdentity) returns (BatchShardStage);
 }

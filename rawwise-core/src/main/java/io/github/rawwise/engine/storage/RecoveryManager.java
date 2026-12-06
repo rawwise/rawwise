@@ -14,18 +14,15 @@ import io.github.rawwise.engine.storage.block.ColdDataBlock;
 import io.github.rawwise.engine.storage.block.DataBlock;
 import io.github.rawwise.engine.storage.block.catalog.ManifestBackedBlockCatalog;
 import io.github.rawwise.engine.storage.manifest.SnapshotManager;
-import io.github.rawwise.engine.storage.reader.ReaderConfig;
-import io.github.rawwise.engine.storage.reader.ReaderContext;
-import io.github.rawwise.engine.storage.reader.ReaderFactoryBootstrap;
-import io.github.rawwise.engine.storage.reader.ReaderFactoryRegistry;
-import io.github.rawwise.engine.storage.reader.ReaderType;
 import io.github.rawwise.engine.storage.spi.Storage;
 import io.github.rawwise.engine.storage.table.TableStore;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -81,6 +78,7 @@ public class RecoveryManager {
             Supplier<Boolean> memoryAvailableChecker,
             Runnable syncFlushTrigger,
             Function<String, TableStore> tableStoreLookup) {
+        List<LmdbInstance> originalTxnTargets = new ArrayList<>();
         log.info("Starting to load existing LMDB instances from {}", ctx.basePath());
         try {
             if (!ctx.storageManager().localDirectoryExists(ctx.basePath())) {
@@ -124,6 +122,9 @@ public class RecoveryManager {
                                 "Max writable limit reached. Loaded instance {} as read-only.",
                                 instanceId);
                     }
+                    if ("_default".equals(tableIdentifier)) {
+                        originalTxnTargets.add(instance);
+                    }
                     log.info("Loaded existing instance: {}", instanceId);
                 } catch (Exception e) {
                     log.error(
@@ -137,7 +138,7 @@ public class RecoveryManager {
         }
 
         if (ctx.walConfig() != null && ctx.durabilityLevel().isWalRequired()) {
-            recoverFromWAL(ctx.failOnError());
+            recoverFromWAL(ctx.failOnError(), originalTxnTargets);
         } else if (ctx.durabilityLevel() == DurabilityLevel.PROCESS) {
             log.info(
                     "Durability level is PROCESS, skipping WAL recovery. Data in LMDB is intact after process restart.");
@@ -160,8 +161,8 @@ public class RecoveryManager {
                 return;
             }
         } catch (IOException e) {
-            log.info("FastPath WAL directory check failed, skipping recovery: {}", fastPathWalDir);
-            return;
+            throw new IllegalStateException(
+                    "Cannot check FastPath WAL directory " + fastPathWalDir, e);
         }
 
         log.info("Starting FastPath WAL recovery from {}", fastPathWalDir);
@@ -177,39 +178,69 @@ public class RecoveryManager {
                 return;
             }
 
+            // Without a trusted version envelope, only empty or already-final keys are safe.
+            var finalEntries =
+                    new java.util.HashMap<
+                            String,
+                            io.github.rawwise.engine.txn.wal.FastPathWalReader
+                                    .FastPathReplayEntry>();
+            for (var entry : entries) {
+                String key =
+                        entry.tableId()
+                                + ":"
+                                + java.util.Base64.getEncoder().encodeToString(entry.keyBytes());
+                finalEntries.put(key, entry);
+            }
+            for (var entry : finalEntries.values()) {
+                LmdbInstance instance = ctx.currentWritableProvider().apply(entry.tableId());
+                if (instance == null)
+                    throw new IllegalStateException("Missing replay target: " + entry.tableId());
+                var instances = new java.util.HashSet<LmdbInstance>();
+                instances.add(instance);
+                TableStore table = ctx.tableStoreFactory().apply(entry.tableId());
+                if (table == null) {
+                    throw new IllegalStateException("Missing replay table: " + entry.tableId());
+                }
+                instances.addAll(table.getAllInstancesDescending());
+                instances.addAll(table.pendingInstances().values());
+                byte[] expected =
+                        "DELETE".equals(entry.writeType())
+                                ? io.github.rawwise.engine.storage.codec.NullableValueCodec
+                                        .encodeTombstone(entry.commitTs())
+                                : entry.valueBytes();
+                for (LmdbInstance candidate : instances) {
+                    byte[] existing = candidate.get(entry.keyBytes());
+                    if (existing != null && !java.util.Arrays.equals(existing, expected)) {
+                        throw new IllegalStateException(
+                                "Cannot prove replay version ordering for table="
+                                        + entry.tableId());
+                    }
+                }
+            }
             int successCount = 0;
             int failureCount = 0;
             int skippedCount = 0;
 
             for (io.github.rawwise.engine.txn.wal.FastPathWalReader.FastPathReplayEntry entry :
-                    entries) {
+                    finalEntries.values()) {
                 try {
-                    TableStore tableStore = ctx.tableStoreFactory().apply(entry.tableId());
-                    if (tableStore == null) {
-                        log.warn(
-                                "FastPath WAL replay: no TableStore for table={}, skipping",
-                                entry.tableId());
-                        skippedCount++;
-                        continue;
-                    }
-
-                    if ("DELETE".equals(entry.writeType()) || entry.valueBytes() == null) {
-                        tableStore.getRawValue(entry.keyBytes());
-                        skippedCount++;
-                        continue;
-                    }
-
                     LmdbInstance instance = ctx.currentWritableProvider().apply(entry.tableId());
                     if (instance == null) {
-                        log.warn(
-                                "FastPath WAL replay: no LMDB instance for table={}, skipping",
-                                entry.tableId());
-                        skippedCount++;
-                        continue;
+                        throw new IllegalStateException(
+                                "No FastPath replay target for " + entry.tableId());
                     }
-
+                    boolean delete = "DELETE".equals(entry.writeType());
+                    if (!delete && entry.valueBytes() == null) {
+                        throw new IllegalStateException(
+                                "Missing FastPath value for " + entry.tableId());
+                    }
+                    byte[] replayValue =
+                            delete
+                                    ? io.github.rawwise.engine.storage.codec.NullableValueCodec
+                                            .encodeTombstone(entry.commitTs())
+                                    : entry.valueBytes();
                     io.github.rawwise.engine.storage.LmdbInstance.PutStatus putStatus =
-                            instance.put(entry.keyBytes(), entry.valueBytes());
+                            instance.put(entry.keyBytes(), replayValue);
                     if (putStatus
                             == io.github.rawwise.engine.storage.LmdbInstance.PutStatus.SUCCESS) {
                         successCount++;
@@ -237,8 +268,11 @@ public class RecoveryManager {
                     successCount,
                     failureCount,
                     skippedCount);
+            if (failureCount > 0) {
+                throw new IllegalStateException("FastPath WAL replay failures: " + failureCount);
+            }
         } catch (Exception e) {
-            log.error("FastPath WAL recovery failed", e);
+            throw new IllegalStateException("FastPath WAL recovery failed; retaining WAL", e);
         }
     }
 
@@ -247,6 +281,10 @@ public class RecoveryManager {
     }
 
     public void recoverFromWAL(boolean failOnError) {
+        recoverFromWAL(failOnError, List.of());
+    }
+
+    private void recoverFromWAL(boolean failOnError, List<LmdbInstance> originalTxnTargets) {
         String walPath;
         boolean isHdfs = ctx.walConfig() != null && ctx.walConfig().isHdfsEnabled();
 
@@ -271,22 +309,41 @@ public class RecoveryManager {
         int successCount = 0;
         int failureCount = 0;
         int skippedCount = 0;
+        var history = readWalHistory(walPath);
+        var transactions = history.stream().filter(RecoveryManager::isTypedTransaction).toList();
+        boolean transactionEvidenceFound = !transactions.isEmpty();
 
         try {
-            NwlWALReader reader = createWALReader(walPath, ctx.hadoopConf());
-            List<WALRecord> unflushedRecords = reader.readUnflushed();
-            reader.close();
-
+            verifyInstalledTransactions(transactions, originalTxnTargets);
+            List<WALRecord> unflushedRecords =
+                    NwlWALReader.filterUnflushed(history).stream()
+                            .filter(record -> !isTypedTransaction(record))
+                            .toList();
             if (unflushedRecords.isEmpty()) {
-                log.info("No unflushed WAL records found");
+                log.info("No unflushed ordinary WAL records found");
                 return;
             }
 
             totalRecords = unflushedRecords.size();
             log.info("Found {} unflushed WAL records to replay", totalRecords);
 
+            if (unflushedRecords.stream()
+                    .anyMatch(r -> "ABORT".equals(r.marker()) && r.commitId() <= 0)) {
+                throw new IllegalStateException(
+                        "Uncorrelated legacy WAL ABORT; manual reconciliation required");
+            }
+            Set<String> abortedWrites =
+                    unflushedRecords.stream()
+                            .filter(r -> "ABORT".equals(r.marker()))
+                            .map(r -> r.uniqTableIdentifier() + ":" + r.commitId())
+                            .collect(Collectors.toSet());
             Map<String, List<WALRecord>> recordsByTable =
                     unflushedRecords.stream()
+                            .filter(r -> !"ABORT".equals(r.marker()))
+                            .filter(
+                                    r ->
+                                            !abortedWrites.contains(
+                                                    r.uniqTableIdentifier() + ":" + r.commitId()))
                             .filter(r -> r.value().length > 0)
                             .collect(
                                     Collectors.groupingBy(
@@ -296,19 +353,27 @@ public class RecoveryManager {
                                                 return tableId != null ? tableId : "unknown";
                                             }));
 
+            if (transactionEvidenceFound && recordsByTable.containsKey("_default")) {
+                throw new IllegalStateException(
+                        "Ordinary WAL redo overlaps the managed transaction target");
+            }
             ReplayResult replayResult = replayWALRecordsWithStats(recordsByTable);
             successCount = replayResult.successCount;
             failureCount = replayResult.failureCount;
             skippedCount = replayResult.skippedCount;
 
-            if (!isHdfs) {
+            if (transactionEvidenceFound && (failureCount != 0 || skippedCount != 0)) {
+                throw new IllegalStateException(
+                        "Incomplete ordinary replay in shared transaction WAL");
+            }
+            if (!isHdfs && !transactionEvidenceFound && failureCount == 0 && skippedCount == 0) {
                 ctx.storageManager().cleanupWALFiles("wal");
             }
             log.info(
                     "WAL recovery completed — total={}, success={}, failure={}, skipped={}"
                             + (isHdfs
                                     ? " (HDFS files retained for cross-node recovery)"
-                                    : " and cleanup done"),
+                                    : " (local cleanup only after all ordinary rows apply and without transaction history)"),
                     totalRecords,
                     successCount,
                     failureCount,
@@ -316,6 +381,10 @@ public class RecoveryManager {
 
         } catch (Exception e) {
             log.error("WAL recovery failed", e);
+            if (transactionEvidenceFound) {
+                throw new IllegalStateException(
+                        "Cannot verify transaction WAL recovery; retaining evidence", e);
+            }
             if (failOnError && ctx.durabilityLevel().isWalRequired()) {
                 throw new RuntimeException(
                         "WAL recovery failed in NODE durability mode, blocking startup", e);
@@ -328,6 +397,71 @@ public class RecoveryManager {
                             + failureCount
                             + " failures in NODE durability mode, blocking startup. "
                             + "Set -Drawwise.storage.recovery.fail-on-error=false to continue.");
+        }
+    }
+
+    private static boolean isTypedTransaction(WALRecord record) {
+        return "DATA".equals(record.marker()) && isTxnWALRecord(record.value());
+    }
+
+    /**
+     * The production orchestrators write row images and this marker atomically to a managed
+     * _default instance. A generic WAL sync marker does not identify that physical target or attest
+     * that the transaction's rows have moved to cold storage.
+     */
+    private void verifyInstalledTransactions(
+            List<WALRecord> transactions, List<LmdbInstance> originalTxnTargets) {
+        for (var transaction : groupTxnRecordsByTxnId(transactions).entrySet()) {
+            long txnId = transaction.getKey();
+            var records = transaction.getValue();
+            var begins =
+                    records.stream()
+                            .filter(record -> record.type() == TxnWALRecord.Type.TXN_BEGIN)
+                            .toList();
+            var data =
+                    records.stream()
+                            .filter(record -> record.type() == TxnWALRecord.Type.TXN_DATA)
+                            .toList();
+            if (begins.size() != 1
+                    || txnId <= 0
+                    || data.stream()
+                            .anyMatch(
+                                    row -> !begins.getFirst().tableIds().contains(row.tableId()))) {
+                throw new IllegalStateException(
+                        "Cannot establish WAL transaction identity for " + txnId);
+            }
+            boolean committed =
+                    records.stream().anyMatch(r -> r.type() == TxnWALRecord.Type.TXN_COMMIT);
+            boolean aborted =
+                    records.stream().anyMatch(r -> r.type() == TxnWALRecord.Type.TXN_ABORT);
+            boolean prepared =
+                    records.stream().anyMatch(r -> r.type() == TxnWALRecord.Type.TXN_PREPARED);
+
+            if ((committed && aborted)
+                    || records.stream()
+                            .anyMatch(
+                                    r ->
+                                            r.type() == TxnWALRecord.Type.TXN_COMMIT
+                                                    && r.commitTs() != txnId)) {
+                throw new IllegalStateException(
+                        "Conflicting WAL transaction decisions for " + txnId);
+            }
+            if (!prepared && (!committed || data.isEmpty())) {
+                continue;
+            }
+            byte[] markerKey = ("__commit_marker__:" + txnId).getBytes(StandardCharsets.UTF_8);
+            if (!committed
+                    || !prepared
+                    || data.isEmpty()
+                    || originalTxnTargets.stream()
+                            .noneMatch(
+                                    instance ->
+                                            Arrays.equals(
+                                                    instance.get(markerKey), new byte[] {1}))) {
+                throw new IllegalStateException(
+                        "Missing an installed committed transaction at its original target: "
+                                + txnId);
+            }
         }
     }
 
@@ -490,7 +624,8 @@ public class RecoveryManager {
                                     : " and cleanup done"));
 
         } catch (Exception e) {
-            log.error("Txn-boundary WAL recovery failed", e);
+            throw new IllegalStateException(
+                    "Txn-boundary WAL recovery failed; retaining evidence and blocking startup", e);
         }
     }
 
@@ -503,8 +638,23 @@ public class RecoveryManager {
 
         if (!hasTxnRecords) {
             log.info("No TXN boundary records found, falling back to legacy WAL recovery");
+            if (unflushedRecords.stream()
+                    .anyMatch(r -> "ABORT".equals(r.marker()) && r.commitId() <= 0)) {
+                throw new IllegalStateException(
+                        "Uncorrelated legacy WAL ABORT; manual reconciliation required");
+            }
+            Set<String> abortedWrites =
+                    unflushedRecords.stream()
+                            .filter(r -> "ABORT".equals(r.marker()))
+                            .map(r -> r.uniqTableIdentifier() + ":" + r.commitId())
+                            .collect(Collectors.toSet());
             Map<String, List<WALRecord>> recordsByTable =
                     unflushedRecords.stream()
+                            .filter(r -> !"ABORT".equals(r.marker()))
+                            .filter(
+                                    r ->
+                                            !abortedWrites.contains(
+                                                    r.uniqTableIdentifier() + ":" + r.commitId()))
                             .filter(r -> r.value().length > 0)
                             .collect(
                                     Collectors.groupingBy(
@@ -513,17 +663,23 @@ public class RecoveryManager {
                                                         extractTableIdFromWALRecord(record.value());
                                                 return tableId != null ? tableId : "unknown";
                                             }));
-            replayWALRecords(recordsByTable);
+            ReplayResult result = replayWALRecordsWithStats(recordsByTable);
+            if (result.failureCount() > 0 || result.skippedCount() > 0) {
+                throw new IllegalStateException("Incomplete legacy WAL replay; retaining evidence");
+            }
             return;
+        }
+
+        if (unflushedRecords.stream().anyMatch(r -> !isTxnWALRecord(r.value()))) {
+            throw new IllegalStateException(
+                    "Mixed transaction and non-transaction WAL records; retaining evidence");
         }
 
         Map<Long, List<TxnWALRecord>> txnGroups = groupTxnRecordsByTxnId(unflushedRecords);
         log.info("Found {} transaction groups in WAL", txnGroups.size());
 
         Map<Long, List<TxnWALRecord>> committedTxns = new LinkedHashMap<>();
-        Map<Long, List<TxnWALRecord>> abortedTxns = new LinkedHashMap<>();
         Map<Long, List<TxnWALRecord>> preparedTxns = new LinkedHashMap<>();
-        Map<Long, List<TxnWALRecord>> uncompletedTxns = new LinkedHashMap<>();
 
         for (Map.Entry<Long, List<TxnWALRecord>> entry : txnGroups.entrySet()) {
             Long txnId = entry.getKey();
@@ -536,29 +692,34 @@ public class RecoveryManager {
             boolean hasPrepared =
                     records.stream().anyMatch(r -> r.type() == TxnWALRecord.Type.TXN_PREPARED);
 
+            if (hasCommit && hasAbort) {
+                throw new IllegalStateException("Conflicting COMMIT and ABORT for txn " + txnId);
+            }
             if (hasCommit) {
                 committedTxns.put(txnId, records);
             } else if (hasAbort) {
-                abortedTxns.put(txnId, records);
+                continue;
             } else if (hasPrepared) {
+                try {
+                    if (txnCommitChecker == null
+                            || !Boolean.TRUE.equals(txnCommitChecker.apply(txnId))) {
+                        throw new IllegalStateException("Commit not confirmed for txn " + txnId);
+                    }
+                } catch (Exception e) {
+                    throw new IllegalStateException(
+                            "UNKNOWN decision for txn " + txnId + "; retaining evidence", e);
+                }
                 preparedTxns.put(txnId, records);
             } else {
-                uncompletedTxns.put(txnId, records);
+                throw new IllegalStateException(
+                        "UNKNOWN decision for incomplete txn " + txnId + "; retaining evidence");
             }
-        }
-
-        for (Map.Entry<Long, List<TxnWALRecord>> entry : uncompletedTxns.entrySet()) {
-            Long txnId = entry.getKey();
-            List<TxnWALRecord> records = entry.getValue();
-            String tableId = resolveTableIdFromTxnRecords(records);
-            writeTxnAbortToWAL(txnId, tableId, walWriter);
-            log.info("Marked uncompleted transaction {} as ABORTED", txnId);
         }
 
         for (Map.Entry<Long, List<TxnWALRecord>> entry : preparedTxns.entrySet()) {
             Long txnId = entry.getKey();
             List<TxnWALRecord> records = entry.getValue();
-            handlePreparedTransaction(txnId, records, txnCommitChecker, walWriter);
+            handlePreparedTransaction(txnId, records, walWriter);
         }
 
         for (Map.Entry<Long, List<TxnWALRecord>> entry : committedTxns.entrySet()) {
@@ -601,34 +762,18 @@ public class RecoveryManager {
                 TxnWALRecord txnRecord = TxnWALRecordCodec.decode(record.value());
                 txnGroups.computeIfAbsent(txnRecord.txnId(), k -> new ArrayList<>()).add(txnRecord);
             } catch (Exception e) {
-                log.warn("Failed to decode txn WAL record at seq={}", record.sequence(), e);
+                throw new IllegalStateException(
+                        "Cannot decode transaction WAL record at seq=" + record.sequence(), e);
             }
         }
         return txnGroups;
     }
 
     private void handlePreparedTransaction(
-            Long txnId,
-            List<TxnWALRecord> records,
-            Function<Long, Boolean> txnCommitChecker,
-            WALWriter walWriter) {
-        boolean metastoreCommitted = false;
-        try {
-            metastoreCommitted = txnCommitChecker != null && txnCommitChecker.apply(txnId);
-        } catch (Exception e) {
-            log.warn("Metastore query failed for txn {}, treating as not committed", txnId, e);
-        }
-
-        if (metastoreCommitted) {
-            writeTxnCommitToWAL(txnId, records, walWriter);
-            replayTxnDataToLMDB(records);
-            log.info("Resolved PREPARED transaction {} as COMMITTED (Metastore confirmed)", txnId);
-        } else {
-            String tableId = resolveTableIdFromTxnRecords(records);
-            writeTxnAbortToWAL(txnId, tableId, walWriter);
-            deleteTxnKeysFromLMDB(records);
-            log.info("Resolved PREPARED transaction {} as ABORTED (Metastore denied)", txnId);
-        }
+            Long txnId, List<TxnWALRecord> records, WALWriter walWriter) {
+        writeTxnCommitToWAL(txnId, records, walWriter);
+        replayTxnDataToLMDB(records);
+        log.info("Resolved PREPARED transaction {} as COMMITTED (Metastore confirmed)", txnId);
     }
 
     private void replayTxnDataToLMDB(List<TxnWALRecord> records) {
@@ -645,10 +790,8 @@ public class RecoveryManager {
             List<TxnWALRecord> dataRecords = entry.getValue();
             LmdbInstance instance = ctx.currentWritableProvider().apply(tableId);
             if (instance == null) {
-                log.error(
-                        "Cannot replay txn data for table {}: no writable instance available",
-                        tableId);
-                continue;
+                throw new IllegalStateException(
+                        "Cannot replay txn data: no writable instance for table " + tableId);
             }
 
             for (TxnWALRecord dataRecord : dataRecords) {
@@ -657,76 +800,14 @@ public class RecoveryManager {
                     byte[] encodedValue = dataRecord.value();
                     LmdbInstance.PutStatus status = instance.put(key, encodedValue);
                     if (status != LmdbInstance.PutStatus.SUCCESS) {
-                        log.warn(
-                                "Txn data replay failed for key in table {}: status={}",
-                                tableId,
-                                status);
+                        throw new IllegalStateException(
+                                "Txn data replay failed for table " + tableId + ": " + status);
                     }
                 } catch (Exception e) {
-                    log.error(
-                            "Failed to replay txn data record for table {}: {}",
-                            tableId,
-                            e.getMessage());
+                    throw new IllegalStateException(
+                            "Failed to replay txn data record for table " + tableId, e);
                 }
             }
-        }
-    }
-
-    private void deleteTxnKeysFromLMDB(List<TxnWALRecord> records) {
-        Map<String, List<byte[]>> keysByTable = new LinkedHashMap<>();
-        for (TxnWALRecord record : records) {
-            if (record.type() == TxnWALRecord.Type.TXN_DATA) {
-                String tableId = record.tableId() != null ? record.tableId() : "unknown";
-                if (record.key() != null) {
-                    keysByTable.computeIfAbsent(tableId, k -> new ArrayList<>()).add(record.key());
-                }
-            }
-        }
-
-        for (Map.Entry<String, List<byte[]>> entry : keysByTable.entrySet()) {
-            String tableId = entry.getKey();
-            List<byte[]> keys = entry.getValue();
-            LmdbInstance instance = ctx.currentWritableProvider().apply(tableId);
-            if (instance == null) {
-                log.error(
-                        "Cannot delete txn keys for table {}: no writable instance available",
-                        tableId);
-                continue;
-            }
-            try {
-                LmdbInstance.BatchDeleteResult result = instance.batchDelete(keys);
-                log.info(
-                        "Deleted {} keys from LMDB for table {} (not found: {})",
-                        result.deletedCount(),
-                        tableId,
-                        result.notFoundCount());
-            } catch (Exception e) {
-                log.error("Failed to delete txn keys from LMDB for table {}", tableId, e);
-            }
-        }
-    }
-
-    private void writeTxnAbortToWAL(Long txnId, String tableId, WALWriter walWriter) {
-        if (walWriter == null) {
-            log.warn("No WALWriter available, skipping TXN_ABORT write for txn {}", txnId);
-            return;
-        }
-        try {
-            TxnWALRecord abortRecord =
-                    TxnWALRecord.abort(txnId, tableId != null ? tableId : "unknown");
-            byte[] encoded = TxnWALRecordCodec.encode(abortRecord);
-            WALRecord walRecord =
-                    new DefaultWALRecord(
-                            System.nanoTime(),
-                            encoded,
-                            System.currentTimeMillis(),
-                            -1L,
-                            tableId,
-                            "DATA");
-            walWriter.write(walRecord);
-            walWriter.forceSync();
-        } catch (Exception e) {
-            log.error("Failed to write TXN_ABORT to WAL for txn {}", txnId, e);
         }
     }
 
@@ -756,25 +837,15 @@ public class RecoveryManager {
                             -1L,
                             tableId,
                             "DATA");
-            walWriter.write(walRecord);
+            var result = walWriter.write(walRecord);
+            if (result == null || result.recordsWritten() != 1 || result.recordsFailed() != 0) {
+                throw new IllegalStateException(
+                        "TXN_COMMIT write did not succeed for txn " + txnId);
+            }
             walWriter.forceSync();
         } catch (Exception e) {
-            log.error("Failed to write TXN_COMMIT to WAL for txn {}", txnId, e);
+            throw new IllegalStateException("Failed to write TXN_COMMIT for txn " + txnId, e);
         }
-    }
-
-    private String resolveTableIdFromTxnRecords(List<TxnWALRecord> records) {
-        for (TxnWALRecord record : records) {
-            if (record.tableId() != null) {
-                return record.tableId();
-            }
-        }
-        for (TxnWALRecord record : records) {
-            if (record.tableIds() != null && !record.tableIds().isEmpty()) {
-                return record.tableIds().get(0);
-            }
-        }
-        return "unknown";
     }
 
     private void restoreShardVersionTracker(
@@ -802,7 +873,8 @@ public class RecoveryManager {
             try {
                 versionTrackerRestorer.accept(entry.getKey(), entry.getValue());
             } catch (Exception e) {
-                log.error("Failed to restore ShardVersionTracker for table {}", entry.getKey(), e);
+                throw new IllegalStateException(
+                        "Failed to restore ShardVersionTracker for table " + entry.getKey(), e);
             }
         }
     }
@@ -933,8 +1005,7 @@ public class RecoveryManager {
 
         try {
             if (!ctx.storageManager().hdfsAvailable()) {
-                log.warn("HDFS storage not available for remote WAL recovery");
-                return;
+                throw new IllegalStateException("Remote WAL storage is unavailable");
             }
 
             if (!ctx.storageManager().hdfsExists(walHdfsDir)) {
@@ -976,30 +1047,39 @@ public class RecoveryManager {
                                     name -> name.endsWith(".parquet") || name.endsWith(".nwl"));
 
             for (Storage.StorageStatus file : walFiles) {
-                try {
-                    String fileName = extractFileName(file.path().location());
-                    ctx.storageManager()
-                            .downloadFromHdfs(
-                                    walHdfsDir + "/" + fileName,
-                                    "wal_recovery/" + tableIdentifier + "/" + fileName);
-                    log.info("Downloaded WAL segment from HDFS: {}", fileName);
-                } catch (Exception e) {
-                    log.error("Failed to download WAL segment: {}", file.path(), e);
-                }
+                String fileName = extractFileName(file.path().location());
+                ctx.storageManager()
+                        .downloadFromHdfs(
+                                walHdfsDir + "/" + fileName,
+                                "wal_recovery/" + tableIdentifier + "/" + fileName);
+                log.info("Downloaded WAL segment from HDFS: {}", fileName);
             }
 
             String localWalDir = ctx.basePath() + "/wal_recovery/" + tableIdentifier;
-            NwlWALReader reader = createWALReader(localWalDir, ctx.hadoopConf());
-            List<WALRecord> unflushedRecords = reader.readUnflushed();
-            reader.close();
+            List<WALRecord> unflushedRecords = verifiedRemoteOrdinaryRecords(localWalDir);
 
             if (unflushedRecords.isEmpty()) {
                 log.info("No unflushed records found in remote WAL for table {}", tableIdentifier);
                 return;
             }
 
+            if (unflushedRecords.stream()
+                    .anyMatch(r -> "ABORT".equals(r.marker()) && r.commitId() <= 0)) {
+                throw new IllegalStateException(
+                        "Uncorrelated legacy WAL ABORT; manual reconciliation required");
+            }
+            Set<String> abortedWrites =
+                    unflushedRecords.stream()
+                            .filter(r -> "ABORT".equals(r.marker()))
+                            .map(r -> r.uniqTableIdentifier() + ":" + r.commitId())
+                            .collect(Collectors.toSet());
             Map<String, List<WALRecord>> recordsByTable =
                     unflushedRecords.stream()
+                            .filter(r -> !"ABORT".equals(r.marker()))
+                            .filter(
+                                    r ->
+                                            !abortedWrites.contains(
+                                                    r.uniqTableIdentifier() + ":" + r.commitId()))
                             .filter(r -> r.value().length > 0)
                             .collect(
                                     Collectors.groupingBy(
@@ -1032,7 +1112,8 @@ public class RecoveryManager {
             log.info("Remote WAL recovery completed for table {}", tableIdentifier);
 
         } catch (Exception e) {
-            log.error("Remote WAL recovery failed for table {}", tableIdentifier, e);
+            throw new IllegalStateException(
+                    "Remote WAL recovery failed for table " + tableIdentifier, e);
         }
     }
 
@@ -1103,24 +1184,13 @@ public class RecoveryManager {
     public Set<String> discoverRemoteWALTables(String walHdfsDir) {
         Set<String> tables = new java.util.HashSet<>();
         if (!ctx.storageManager().hdfsAvailable()) {
-            return tables;
+            throw new IllegalStateException("Remote WAL storage is unavailable");
         }
         try {
             if (!ctx.storageManager().hdfsExists(walHdfsDir)) {
                 return tables;
             }
-            List<Storage.StorageStatus> files =
-                    ctx.storageManager()
-                            .listHdfsFilesWithFilter(
-                                    walHdfsDir,
-                                    name -> name.endsWith(".parquet") || name.endsWith(".nwl"));
-            if (files.isEmpty()) {
-                return tables;
-            }
-            NwlWALReader reader = createWALReader(walHdfsDir, ctx.hadoopConf());
-            List<WALRecord> unflushedRecords = reader.readUnflushed();
-            reader.close();
-            for (WALRecord r : unflushedRecords) {
+            for (WALRecord r : verifiedRemoteOrdinaryRecords(walHdfsDir)) {
                 if (r.value().length > 0) {
                     String tid = extractTableIdFromWALRecord(r.value());
                     if (tid != null && !"unknown".equals(tid)) {
@@ -1128,19 +1198,33 @@ public class RecoveryManager {
                     }
                 }
             }
-        } catch (Exception e) {
-            log.warn("Failed to discover remote WAL tables from {}", walHdfsDir, e);
+        } catch (IOException e) {
+            throw new IllegalStateException(
+                    "Cannot discover remote WAL tables from " + walHdfsDir, e);
         }
         return tables;
     }
 
+    private List<WALRecord> verifiedRemoteOrdinaryRecords(String walDir) {
+        var history = readWalHistory(walDir);
+        verifyInstalledTransactions(
+                history.stream().filter(RecoveryManager::isTypedTransaction).toList(), List.of());
+        return NwlWALReader.filterUnflushed(history).stream()
+                .filter(record -> !isTypedTransaction(record))
+                .toList();
+    }
+
+    private List<WALRecord> readWalHistory(String walDir) {
+        try (NwlWALReader reader = createWALReader(walDir, ctx.hadoopConf())) {
+            return reader.readAll();
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot read complete WAL history at " + walDir, e);
+        }
+    }
+
     private NwlWALReader createWALReader(String basePath, Configuration hadoopConf)
             throws IOException {
-        ReaderFactoryBootstrap.ensureInitialized();
-        ReaderConfig config = ReaderConfig.builder(ReaderType.WAL).filePath(basePath).build();
-        ReaderContext ctx = ReaderContext.ofHadoopConfig(hadoopConf);
-        return ReaderFactoryRegistry.getInstance()
-                .create(ReaderType.WAL, NwlWALReader.class, config, ctx);
+        return new NwlWALReader(basePath, hadoopConf, true);
     }
 
     private void replayWALRecords(Map<String, List<WALRecord>> recordsByTable) {
@@ -1326,6 +1410,22 @@ public class RecoveryManager {
         }
     }
 
+    void recoverBatchShards(TableStore table) {
+        var decisionMetastore = metastore;
+        if (decisionMetastore == null) return;
+        try {
+            DynamicMmapStoreLmdbOps.recoverBatchShards(
+                    table,
+                    new io.github.rawwise.engine.txn.ingest.MetastoreGlobalCommitMarkerStore(
+                            decisionMetastore));
+        } catch (Exception e) {
+            log.warn(
+                    "Could not discover batch shards for {}; leaving them for retry",
+                    table.getTableIdentifier(),
+                    e);
+        }
+    }
+
     public void cleanupPendingInstances(String tableIdentifier) {
         TableStore tableStore = ctx.tableStoreFactory().apply(tableIdentifier);
         if (tableStore == null) {
@@ -1334,6 +1434,8 @@ public class RecoveryManager {
                     tableIdentifier);
             return;
         }
+
+        recoverBatchShards(tableStore);
 
         Set<String> committedInstanceIds = new java.util.HashSet<>();
         CommitMarker commitMarker = tableStore.commitMarker();
@@ -1360,7 +1462,8 @@ public class RecoveryManager {
 
         List<DataBlock> pendingBlocks = tableStore.blockCatalog().pendingBlocks();
         for (DataBlock pending : pendingBlocks) {
-            if (!committedInstanceIds.contains(pending.blockId())) {
+            if (!TableStore.isBatchShardInstance(pending.blockId())
+                    && !committedInstanceIds.contains(pending.blockId())) {
                 log.info(
                         "Cleaning up PENDING instance {} from previous crash, treating as uncommitted",
                         pending.blockId());

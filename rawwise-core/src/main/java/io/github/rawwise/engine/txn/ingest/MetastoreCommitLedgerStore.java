@@ -136,6 +136,23 @@ public class MetastoreCommitLedgerStore implements CommitLedgerStore {
 
     @Override
     public CommitLedger updateState(String idempotencyKey, BatchState newState) throws IOException {
+        return transition(idempotencyKey, newState, java.util.function.UnaryOperator.identity());
+    }
+
+    @Override
+    public CommitLedger completeCommit(String idempotencyKey, long txnId, long commitTs)
+            throws IOException {
+        return transition(
+                idempotencyKey,
+                BatchState.COMMITTED,
+                ledger -> ledger.withCommitInfo(txnId, commitTs));
+    }
+
+    private CommitLedger transition(
+            String idempotencyKey,
+            BatchState newState,
+            java.util.function.UnaryOperator<CommitLedger> update)
+            throws IOException {
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
             throw new IllegalArgumentException("idempotencyKey must not be blank");
         }
@@ -160,7 +177,7 @@ public class MetastoreCommitLedgerStore implements CommitLedgerStore {
                             + ")");
         }
 
-        CommitLedger updated = current.withState(newState);
+        CommitLedger updated = update.apply(current.withState(newState));
         byte[] key = buildKey(current.tableId(), idempotencyKey);
         byte[] oldValue = serialize(current);
         byte[] newValue = serialize(updated);

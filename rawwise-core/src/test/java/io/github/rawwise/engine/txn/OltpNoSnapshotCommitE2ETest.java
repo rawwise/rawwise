@@ -58,7 +58,7 @@ class OltpNoSnapshotCommitE2ETest {
 
         TxnOrchestrator orch =
                 TxnOrchestratorFactory.create(
-                        TxnEngineConfig.planA(),
+                        TxnEngineConfig.planAWithWalMode(TxnEngineConfig.WalMode.NONE),
                         metastore,
                         lmdbInstance,
                         CATALOG,

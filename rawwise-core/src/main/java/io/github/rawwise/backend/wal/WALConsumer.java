@@ -3,6 +3,7 @@ package io.github.rawwise.backend.wal;
 import com.lmax.disruptor.EventHandler;
 import com.lmax.disruptor.LifecycleAware;
 import io.github.rawwise.engine.spi.FaultInjector;
+import io.github.rawwise.engine.storage.writer.WriteResult;
 import java.io.IOException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -13,50 +14,36 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.hadoop.conf.Configuration;
-import org.apache.hadoop.fs.FSDataOutputStream;
-import org.apache.hadoop.fs.FileSystem;
-import org.apache.hadoop.fs.Path;
 
 @Slf4j
 public class WALConsumer implements EventHandler<WALEvent>, LifecycleAware {
-
-    private static final int MAX_WRITE_RETRIES = 3;
-    private static final long RETRY_BASE_DELAY_MS = 100;
-    private static final long RECOVERY_CHECK_INTERVAL_MS = 30_000;
-    private static final int CIRCUIT_BREAKER_FAILURE_THRESHOLD = 10;
-    private static final int CIRCUIT_BREAKER_RESET_TIMEOUT_SECONDS = 120;
-
-    private volatile WALWriter writer;
-    private final WALConfig config;
-    private final Configuration hadoopConfig;
+    private final WALWriter writer;
     private final AtomicLong processedCount = new AtomicLong(0);
     private final AtomicLong errorCount = new AtomicLong(0);
     private final AtomicLong consecutiveFailureCount = new AtomicLong(0);
-    private final ReentrantLock recoveryLock = new ReentrantLock();
-
     private volatile boolean running = false;
     private final AtomicLong lastCommittedSequence = new AtomicLong(-1);
-    private volatile long lastHdfsRecoveryAttemptTime = 0;
     private volatile long lastWalPersistedSequence = -1;
     private volatile boolean hdfsUnavailable = false;
     private volatile boolean circuitBreakerOpen = false;
-    private volatile long circuitBreakerOpenTime = 0;
-    private final AtomicLong skippedWriteCount = new AtomicLong(0);
-    private final AtomicLong totalSkippedWriteCount = new AtomicLong(0);
-    private volatile ScheduledExecutorService recoveryScheduler;
     private volatile Runnable onConsumerStopped;
     private volatile Runnable onCircuitBreakerOpen;
     private final AtomicBoolean started = new AtomicBoolean(false);
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private boolean failed;
 
     private final boolean groupCommitEnabled;
     private final int batchSizeThreshold;
     private final long batchFlushIntervalMs;
-    private final AtomicLong batchCounter = new AtomicLong(0);
-    private volatile long lastForceSyncTime = System.currentTimeMillis();
+    private long batchCounter;
+    private long pendingSequence = -1;
+    private long lastForceSyncTime = System.currentTimeMillis();
     private volatile long lastForceSyncedSequence = -1;
     private final ReentrantLock forceSyncLock = new ReentrantLock();
+    // Condition waits must never reacquire a lock held across blocking writer I/O.
+    private final ReentrantLock acknowledgementLock = new ReentrantLock();
     private final java.util.concurrent.locks.Condition forceSyncCondition =
-            forceSyncLock.newCondition();
+            acknowledgementLock.newCondition();
     private volatile ScheduledExecutorService groupCommitFlushScheduler;
     private volatile ScheduledFuture<?> groupCommitFlushTask;
     private final FaultInjector faultInjector;
@@ -70,13 +57,10 @@ public class WALConsumer implements EventHandler<WALEvent>, LifecycleAware {
             String fileFormat,
             Configuration hadoopConfig,
             FaultInjector faultInjector) {
-        this.config = config;
-        this.hadoopConfig = hadoopConfig;
         this.faultInjector = faultInjector != null ? faultInjector : FaultInjector.NOOP;
         this.groupCommitEnabled = config.groupCommitEnabled();
         this.batchSizeThreshold = config.groupCommitBatchSize();
         this.batchFlushIntervalMs = config.groupCommitFlushIntervalMs();
-
         if (config.isHdfsEnabled()) {
             this.writer =
                     new HdfsWALWriter(
@@ -100,16 +84,15 @@ public class WALConsumer implements EventHandler<WALEvent>, LifecycleAware {
 
     @Override
     public void onEvent(WALEvent event, long sequence, boolean endOfBatch) throws Exception {
-        if (!running) {
-            return;
-        }
-
+        forceSyncLock.lock();
         try {
-            WALRecord entry = event.getEntry();
-            if (entry == null) {
+            if (!running) {
                 return;
             }
-
+            WALRecord entry = event.getEntry();
+            if (entry == null) {
+                throw new IOException("Missing WAL record at sequence " + sequence);
+            }
             WALRecord newEntry =
                     new DefaultWALRecord(
                             sequence,
@@ -118,161 +101,137 @@ public class WALConsumer implements EventHandler<WALEvent>, LifecycleAware {
                             entry.commitId(),
                             entry.uniqTableIdentifier(),
                             entry.marker());
-
-            boolean written = writeWithRetry(newEntry);
-            faultInjector.inject(FaultInjector.InjectionPoint.DURING_WAL_FLUSH_SIGTERM);
-            lastCommittedSequence.updateAndGet(current -> Math.max(current, sequence));
-            if (written) {
-                lastWalPersistedSequence = sequence;
+            WriteResult result = writer.write(newEntry);
+            if (result == null || result.recordsWritten() != 1 || result.recordsFailed() != 0) {
+                throw new IOException("WAL write did not succeed at sequence " + sequence);
             }
-
-            maybeRecoverFromHdfsUnavailable();
+            faultInjector.inject(FaultInjector.InjectionPoint.DURING_HDFS_WRITE);
+            faultInjector.inject(FaultInjector.InjectionPoint.DURING_WAL_FLUSH_SIGTERM);
+            pendingSequence = sequence;
+            batchCounter++;
+            if (groupCommitEnabled) {
+                if (batchCounter >= batchSizeThreshold
+                        || System.currentTimeMillis() - lastForceSyncTime >= batchFlushIntervalMs) {
+                    forceSyncPending();
+                }
+            } else if (endOfBatch) {
+                forceSyncPending();
+            }
             processedCount.incrementAndGet();
             event.markProcessed();
-
-            if (groupCommitEnabled) {
-                long count = batchCounter.incrementAndGet();
-                long now = System.currentTimeMillis();
-                if (count >= batchSizeThreshold
-                        || now - lastForceSyncTime >= batchFlushIntervalMs) {
-                    doGroupForceSync();
-                }
-            } else {
-                if (endOfBatch && writer != null) {
-                    writer.forceSync();
-                }
-            }
-
         } catch (Exception e) {
-            errorCount.incrementAndGet();
-            log.error("Critical error processing event at sequence: {}", sequence, e);
-
-            if (!attemptRecovery(lastCommittedSequence.get(), e)) {
-                running = false;
-                if (onConsumerStopped != null) {
-                    onConsumerStopped.run();
-                }
-                throw e;
-            }
+            stopAfterFailure(e);
+            throw e;
+        } finally {
+            forceSyncLock.unlock();
         }
+    }
+
+    private void forceSyncPending() throws IOException {
+        if (batchCounter == 0 || failed) {
+            return;
+        }
+        writer.forceSync();
+        faultInjector.inject(FaultInjector.InjectionPoint.DURING_WAL_FLUSH);
+        lastWalPersistedSequence = pendingSequence;
+        lastForceSyncedSequence = pendingSequence;
+        lastCommittedSequence.set(pendingSequence);
+        batchCounter = 0;
+        lastForceSyncTime = System.currentTimeMillis();
+        signalAcknowledgementWaiters();
     }
 
     private void doGroupForceSync() {
         forceSyncLock.lock();
         try {
-            if (writer == null) {
+            if (running) {
+                forceSyncPending();
+            }
+        } catch (Exception e) {
+            stopAfterFailure(e);
+        } finally {
+            forceSyncLock.unlock();
+        }
+    }
+
+    private void stopAfterFailure(Exception error) {
+        if (failed) {
+            return;
+        }
+        failed = true;
+        running = false;
+        hdfsUnavailable = true;
+        circuitBreakerOpen = true;
+        errorCount.incrementAndGet();
+        consecutiveFailureCount.incrementAndGet();
+        log.error("WAL consumer stopped; unacknowledged writes require recovery", error);
+        try {
+            if (onConsumerStopped != null) {
+                onConsumerStopped.run();
+            }
+            if (onCircuitBreakerOpen != null) {
+                onCircuitBreakerOpen.run();
+            }
+        } finally {
+            signalAcknowledgementWaiters();
+        }
+    }
+
+    @Override
+    public void onStart() {
+        forceSyncLock.lock();
+        try {
+            if (closed.get() || failed || !started.compareAndSet(false, true)) {
                 return;
             }
-            long sequenceAtForceSync = lastCommittedSequence.get();
-            writer.forceSync();
-            faultInjector.inject(FaultInjector.InjectionPoint.DURING_WAL_FLUSH);
-            lastForceSyncedSequence = sequenceAtForceSync;
-            batchCounter.set(0);
-            lastForceSyncTime = System.currentTimeMillis();
-            forceSyncCondition.signalAll();
-        } catch (IOException e) {
-            log.error(
-                    "Group commit forceSync failed at sequence {}", lastCommittedSequence.get(), e);
-            batchCounter.set(0);
-            lastForceSyncTime = System.currentTimeMillis();
-            forceSyncCondition.signalAll();
+            running = true;
+            if (groupCommitEnabled) {
+                groupCommitFlushScheduler =
+                        Executors.newSingleThreadScheduledExecutor(
+                                r -> {
+                                    Thread t = new Thread(r, "wal-group-commit-flush");
+                                    t.setDaemon(true);
+                                    return t;
+                                });
+                groupCommitFlushTask =
+                        groupCommitFlushScheduler.scheduleWithFixedDelay(
+                                this::doGroupForceSync,
+                                batchFlushIntervalMs,
+                                batchFlushIntervalMs,
+                                TimeUnit.MILLISECONDS);
+            }
         } finally {
             forceSyncLock.unlock();
         }
     }
 
     @Override
-    public void onStart() {
-        if (!started.compareAndSet(false, true)) {
-            return;
-        }
-        running = true;
-
-        recoveryScheduler =
-                Executors.newSingleThreadScheduledExecutor(
-                        r -> {
-                            Thread t = new Thread(r, "wal-hdfs-recovery");
-                            t.setDaemon(true);
-                            return t;
-                        });
-        recoveryScheduler.scheduleAtFixedRate(
-                this::checkHdfsRecovery,
-                RECOVERY_CHECK_INTERVAL_MS,
-                RECOVERY_CHECK_INTERVAL_MS,
-                TimeUnit.MILLISECONDS);
-
-        if (groupCommitEnabled) {
-            groupCommitFlushScheduler =
-                    Executors.newSingleThreadScheduledExecutor(
-                            r -> {
-                                Thread t = new Thread(r, "wal-group-commit-flush");
-                                t.setDaemon(true);
-                                return t;
-                            });
-            groupCommitFlushTask =
-                    groupCommitFlushScheduler.scheduleWithFixedDelay(
-                            () -> {
-                                if (batchCounter.get() > 0 && running) {
-                                    doGroupForceSync();
-                                }
-                            },
-                            batchFlushIntervalMs,
-                            batchFlushIntervalMs,
-                            TimeUnit.MILLISECONDS);
-            log.info(
-                    "WALConsumer group commit enabled: batchSize={}, flushIntervalMs={}",
-                    batchSizeThreshold,
-                    batchFlushIntervalMs);
-        }
-
-        log.info("WALConsumer started with writer: {}", writer.getClass().getSimpleName());
-    }
-
-    @Override
     public void onShutdown() {
-        running = false;
-
-        if (groupCommitFlushTask != null) {
-            groupCommitFlushTask.cancel(false);
-        }
-        if (groupCommitFlushScheduler != null) {
-            groupCommitFlushScheduler.shutdown();
-            try {
-                if (!groupCommitFlushScheduler.awaitTermination(5, TimeUnit.SECONDS)) {
-                    groupCommitFlushScheduler.shutdownNow();
-                }
-            } catch (InterruptedException e) {
-                groupCommitFlushScheduler.shutdownNow();
-                Thread.currentThread().interrupt();
-            }
-        }
-
-        if (groupCommitEnabled && batchCounter.get() > 0) {
-            doGroupForceSync();
-        }
-
-        if (recoveryScheduler != null) {
-            recoveryScheduler.shutdown();
-            try {
-                if (!recoveryScheduler.awaitTermination(5, TimeUnit.SECONDS)) {
-                    recoveryScheduler.shutdownNow();
-                }
-            } catch (InterruptedException e) {
-                recoveryScheduler.shutdownNow();
-                Thread.currentThread().interrupt();
-            }
-        }
+        forceSyncLock.lock();
         try {
-            if (writer != null) {
-                writer.close();
+            if (!closed.compareAndSet(false, true)) {
+                return;
             }
-            log.info(
-                    "WALConsumer shutdown completed. Processed: {}, Errors: {}, TotalSkippedWrites: {}",
-                    processedCount.get(),
-                    errorCount.get(),
-                    totalSkippedWriteCount.get());
-        } catch (Exception e) {
-            log.error("Error during shutdown", e);
+            running = false;
+            if (groupCommitFlushTask != null) {
+                groupCommitFlushTask.cancel(false);
+            }
+            if (groupCommitFlushScheduler != null) {
+                groupCommitFlushScheduler.shutdown();
+            }
+            try {
+                forceSyncPending();
+            } catch (Exception e) {
+                stopAfterFailure(e);
+            }
+            signalAcknowledgementWaiters();
+            try {
+                writer.close();
+            } catch (Exception e) {
+                log.error("Error closing WAL writer", e);
+            }
+        } finally {
+            forceSyncLock.unlock();
         }
     }
 
@@ -289,7 +248,16 @@ public class WALConsumer implements EventHandler<WALEvent>, LifecycleAware {
     }
 
     ReentrantLock getForceSyncLock() {
-        return forceSyncLock;
+        return acknowledgementLock;
+    }
+
+    private void signalAcknowledgementWaiters() {
+        acknowledgementLock.lock();
+        try {
+            forceSyncCondition.signalAll();
+        } finally {
+            acknowledgementLock.unlock();
+        }
     }
 
     public long getLastWalPersistedSequence() {
@@ -297,7 +265,7 @@ public class WALConsumer implements EventHandler<WALEvent>, LifecycleAware {
     }
 
     public long getTotalSkippedWriteCount() {
-        return totalSkippedWriteCount.get();
+        return 0;
     }
 
     public boolean isHdfsUnavailable() {
@@ -322,213 +290,5 @@ public class WALConsumer implements EventHandler<WALEvent>, LifecycleAware {
 
     public long getConsecutiveFailureCount() {
         return consecutiveFailureCount.get();
-    }
-
-    private boolean writeWithRetry(WALRecord entry) throws IOException {
-        if (circuitBreakerOpen) {
-            long elapsedSeconds = (System.currentTimeMillis() - circuitBreakerOpenTime) / 1000;
-            if (elapsedSeconds < CIRCUIT_BREAKER_RESET_TIMEOUT_SECONDS) {
-                log.warn(
-                        "Circuit breaker is OPEN. Degrading to LMDB-only for sequence {}. "
-                                + "HDFS has been unavailable for {}s. Data persists in LMDB only.",
-                        entry.sequence(),
-                        elapsedSeconds);
-                skippedWriteCount.incrementAndGet();
-                totalSkippedWriteCount.incrementAndGet();
-                return false;
-            }
-            log.info("Circuit breaker timeout elapsed, attempting half-open state");
-            circuitBreakerOpen = false;
-            hdfsUnavailable = false;
-            consecutiveFailureCount.set(0);
-        }
-
-        if (hdfsUnavailable) {
-            skippedWriteCount.incrementAndGet();
-            totalSkippedWriteCount.incrementAndGet();
-            return false;
-        }
-
-        IOException lastError = null;
-        for (int i = 0; i < MAX_WRITE_RETRIES; i++) {
-            try {
-                writer.write(entry);
-                faultInjector.inject(FaultInjector.InjectionPoint.DURING_HDFS_WRITE);
-                consecutiveFailureCount.set(0);
-                return true;
-            } catch (IOException e) {
-                lastError = e;
-                long failures = consecutiveFailureCount.incrementAndGet();
-                log.warn("HDFS WAL write failed (failure #{}): {}", failures, e.getMessage());
-
-                if (failures >= CIRCUIT_BREAKER_FAILURE_THRESHOLD) {
-                    circuitBreakerOpen = true;
-                    circuitBreakerOpenTime = System.currentTimeMillis();
-                    hdfsUnavailable = true;
-                    log.error(
-                            "Circuit breaker OPENED after {} consecutive HDFS write failures. "
-                                    + "WAL writes will be skipped (data persists in LMDB) until HDFS recovers.",
-                            failures);
-                    if (onCircuitBreakerOpen != null) {
-                        onCircuitBreakerOpen.run();
-                    }
-                    skippedWriteCount.incrementAndGet();
-                    totalSkippedWriteCount.incrementAndGet();
-                    return false;
-                }
-
-                if (i < MAX_WRITE_RETRIES - 1) {
-                    long delay = RETRY_BASE_DELAY_MS * (1L << i);
-                    try {
-                        Thread.sleep(delay);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        throw lastError;
-                    }
-                }
-            }
-        }
-
-        hdfsUnavailable = true;
-        skippedWriteCount.incrementAndGet();
-        totalSkippedWriteCount.incrementAndGet();
-        log.warn(
-                "HDFS WAL write failed after {} retries. WAL writes will be skipped until HDFS recovers. "
-                        + "Data is still persisted in LMDB (process-level durability). Cross-node durability is NOT guaranteed.",
-                MAX_WRITE_RETRIES);
-        return false;
-    }
-
-    private boolean isHdfsWritable() {
-        try {
-            Path hdfsPath = new Path(config.hdfsBasePath());
-            FileSystem fs = hdfsPath.getFileSystem(hadoopConfig);
-            if (!fs.exists(hdfsPath)) {
-                return false;
-            }
-            Path probePath = new Path(hdfsPath, ".recovery_probe_" + System.currentTimeMillis());
-            try (FSDataOutputStream out = fs.create(probePath, true)) {
-                out.write(0);
-                out.hsync();
-            }
-            fs.delete(probePath, false);
-            return true;
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    private void checkHdfsRecovery() {
-        if (!hdfsUnavailable || !running) {
-            return;
-        }
-
-        long now = System.currentTimeMillis();
-        if (now - lastHdfsRecoveryAttemptTime < RECOVERY_CHECK_INTERVAL_MS) {
-            return;
-        }
-        lastHdfsRecoveryAttemptTime = now;
-
-        performRecovery();
-    }
-
-    private void performRecovery() {
-        recoveryLock.lock();
-        try {
-            if (!isHdfsWritable()) {
-                log.debug("HDFS still unavailable, WAL writes remain skipped");
-                return;
-            }
-
-            try {
-                writer.close();
-            } catch (IOException e) {
-                log.warn("Failed to close old WAL writer during HDFS recovery", e);
-            }
-
-            writer =
-                    new HdfsWALWriter(
-                            config.storeId(),
-                            config.executorId(),
-                            config.hdfsBasePath(),
-                            config.segmentSize(),
-                            config.syncIntervalMs(),
-                            hadoopConfig,
-                            groupCommitEnabled);
-
-            hdfsUnavailable = false;
-            circuitBreakerOpen = false;
-            consecutiveFailureCount.set(0);
-            long skipped = skippedWriteCount.getAndSet(0);
-            log.info(
-                    "Recovered HDFS WAL writer. Resuming WAL writes. {} writes were skipped during outage.",
-                    skipped);
-        } finally {
-            recoveryLock.unlock();
-        }
-    }
-
-    private void maybeRecoverFromHdfsUnavailable() {
-        if (!hdfsUnavailable) {
-            return;
-        }
-        long now = System.currentTimeMillis();
-        if (now - lastHdfsRecoveryAttemptTime < RECOVERY_CHECK_INTERVAL_MS) {
-            return;
-        }
-        lastHdfsRecoveryAttemptTime = now;
-        performRecovery();
-    }
-
-    private boolean attemptRecovery(long failedSequence, Exception error) {
-        recoveryLock.lock();
-        try {
-            log.warn("Attempting recovery after failure at sequence: {}", failedSequence);
-
-            boolean isHdfsError = isHdfsError(error);
-            if (isHdfsError) {
-                hdfsUnavailable = true;
-                skippedWriteCount.incrementAndGet();
-                totalSkippedWriteCount.incrementAndGet();
-                log.warn(
-                        "HDFS error detected. WAL writes will be skipped until HDFS recovers. "
-                                + "Data is still persisted in LMDB.");
-                return true;
-            }
-
-            try {
-                writer.forceSync();
-                log.info(
-                        "Recovery completed via forceSync, resuming from sequence: {}",
-                        failedSequence + 1);
-                return true;
-            } catch (IOException e) {
-                log.error("Failed to sync during recovery", e);
-            }
-
-            return false;
-        } finally {
-            recoveryLock.unlock();
-        }
-    }
-
-    private boolean isHdfsError(Throwable error) {
-        if (error == null) {
-            return false;
-        }
-        String className = error.getClass().getName();
-        if (className.startsWith("org.apache.hadoop.")) {
-            return true;
-        }
-        String message = error.getMessage();
-        if (message != null
-                && (message.contains("HDFS")
-                        || message.contains("NameNode")
-                        || message.contains("DataNode")
-                        || message.contains("ConnectException")
-                        || message.contains("NoRouteToHostException"))) {
-            return true;
-        }
-        return isHdfsError(error.getCause());
     }
 }

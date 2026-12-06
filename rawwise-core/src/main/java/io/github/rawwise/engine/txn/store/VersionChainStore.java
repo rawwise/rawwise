@@ -90,6 +90,10 @@ public class VersionChainStore {
             while (pos < versions.size() && versions.get(pos).commitTs() > entry.commitTs()) {
                 pos++;
             }
+            if (pos < versions.size() && versions.get(pos).commitTs() == entry.commitTs()) {
+                versions.set(pos, entry);
+                return;
+            }
             versions.add(pos, entry);
             while (versions.size() > MAX_IN_MEMORY_VERSIONS_PER_CHAIN) {
                 VersionEntry removed = versions.remove(versions.size() - 1);

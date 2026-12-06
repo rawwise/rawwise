@@ -83,7 +83,10 @@ public class BlockRoutingTableReader extends AbstractReader implements TableRead
                             .map(PrimaryKeyIndex.PKLocation::blockId)
                             .collect(Collectors.toSet());
             return blocks.stream()
-                    .filter(b -> matchingBlockIds.contains(b.blockId()))
+                    .filter(
+                            b ->
+                                    TableStore.isBatchShardInstance(b.blockId())
+                                            || matchingBlockIds.contains(b.blockId()))
                     .collect(Collectors.toList());
         } catch (IOException e) {
             return blocks;

@@ -24,7 +24,6 @@ import io.github.rawwise.engine.storage.table.key.KeyCodec;
 import io.github.rawwise.engine.txn.SimpleTableRef;
 import io.github.rawwise.engine.txn.state.TxnContext;
 import io.github.rawwise.engine.txn.state.TxnContextHolder;
-import io.github.rawwise.engine.txn.wal.FastPathWalWriter;
 import io.github.rawwise.engine.vector.JVectorVectorIndex;
 import io.github.rawwise.engine.vector.ShardCentroids;
 import io.github.rawwise.engine.vector.VectorIndex;
@@ -104,7 +103,6 @@ public class ExecutorPointQueryServiceImpl
     private final String warehousePath;
     private final RawWiseConfig config;
     private final ConcurrentHashMap<String, StoreEntry> storeCache = new ConcurrentHashMap<>();
-    private volatile FastPathWalWriter fastPathWalWriter;
     // P2: 每个 tableIdentifier 的本地 routingTableEpoch，初始 1。
     // 实际生产由 Backend Server 通过推送/周期刷新更新；当前提供 RPC 接口可被外部设置。
     private final ConcurrentHashMap<String, Long> routingTableEpochs = new ConcurrentHashMap<>();
@@ -151,15 +149,10 @@ public class ExecutorPointQueryServiceImpl
         this.config = config;
     }
 
-    /** Inject FastPathWalWriter for group-commit WAL persistence on point-query write path. */
     private GrpcWalReplicator walReplicator;
 
     public void setWalReplicator(GrpcWalReplicator replicator) {
         this.walReplicator = replicator;
-    }
-
-    public void setFastPathWalWriter(FastPathWalWriter writer) {
-        this.fastPathWalWriter = writer;
     }
 
     /**
@@ -436,8 +429,7 @@ public class ExecutorPointQueryServiceImpl
             } else {
                 valueBytes = request.getData().toByteArray();
             }
-            // WAL 写入由 WalWriteAdapter.executeWithWalGuard() 在 store.write() 路径中统一处理，
-            // 不再在此处通过 fastPathWalWriter 重复写入。
+            // WAL 写入由 WalWriteAdapter.executeWithWalGuard() 在 store.write() 路径中统一处理。
         } finally {
             TxnContextHolder.clear();
         }
@@ -614,8 +606,7 @@ public class ExecutorPointQueryServiceImpl
             } else {
                 valueBytes = request.getData().toByteArray();
             }
-            // WAL 写入由 WalWriteAdapter.executeWithWalGuard() 在 store.write() 路径中统一处理，
-            // 不再在此处通过 fastPathWalWriter 重复写入。
+            // WAL 写入由 WalWriteAdapter.executeWithWalGuard() 在 store.write() 路径中统一处理。
             // WalWriteAdapter 有更完整的错误处理（HDFS 不可用检查、failure policy、group commit）。
         } finally {
             TxnContextHolder.clear();

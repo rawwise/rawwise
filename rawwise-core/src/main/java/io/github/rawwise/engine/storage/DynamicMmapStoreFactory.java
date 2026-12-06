@@ -156,7 +156,11 @@ public class DynamicMmapStoreFactory {
 
             WalWriteAdapter walWriteAdapter =
                     new WalWriteAdapter(
-                            walComponents.wal(), walComponents.durabilityLevel(), walFailedCount);
+                            walComponents.wal(),
+                            walComponents.durabilityLevel(),
+                            walFailedCount,
+                            WalWriteAdapter.FailurePolicy.fromString(
+                                    config.get(RawWiseOptions.WAL_FAILURE_POLICY)));
 
             int maxPendingBatchSize = config.get(RawWiseOptions.MAX_PENDING_BATCH_SIZE);
             long maxPendingBatchBytes = config.get(RawWiseOptions.MAX_PENDING_BATCH_BYTES);

@@ -160,6 +160,16 @@ public final class CatalogLevelTxnOrchestratorImpl implements CatalogLevelTxnOrc
     }
 
     @Override
+    public Optional<TxnResult> retryCommit(long txnId) {
+        return delegate.retryCommit(txnId);
+    }
+
+    @Override
+    public Optional<TxnResult> retryAbort(long txnId) {
+        return delegate.retryAbort(txnId);
+    }
+
+    @Override
     public TxnResult commit(TxnContext ctx) {
         return delegate.commit(ctx);
     }

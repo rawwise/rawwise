@@ -2,9 +2,12 @@ package io.github.rawwise.engine.txn.orchestrate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.lenient;
-import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verify;
 
+import io.github.rawwise.backend.wal.WAL;
 import io.github.rawwise.engine.storage.LmdbInstance;
 import io.github.rawwise.engine.txn.IsolationLevel;
 import io.github.rawwise.engine.txn.state.TxnContext;
@@ -13,6 +16,7 @@ import io.github.rawwise.governance.config.TxnEngineConfig;
 import io.github.rawwise.metastore.InMemoryMetastore;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Set;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -35,6 +39,7 @@ class TxnOrchestratorFactoryTest {
     private InMemoryMetastore metastore;
 
     @Mock private LmdbInstance lmdbInstance;
+    @Mock private WAL wal;
 
     private static final String CATALOG = "test_catalog";
     private static final String DATABASE = "test_db";
@@ -55,8 +60,12 @@ class TxnOrchestratorFactoryTest {
         lenient().when(lmdbInstance.readOnly()).thenReturn(false);
         lenient().when(lmdbInstance.put(any(), any())).thenReturn(LmdbInstance.PutStatus.SUCCESS);
         lenient()
-                .when(lmdbInstance.batchPut(any(), any()))
-                .thenReturn(new LmdbInstance.BatchPutResult(0, LmdbInstance.PutStatus.SUCCESS));
+                .when(lmdbInstance.batchPutWithMarker(any(), any(), any(), any()))
+                .thenAnswer(
+                        invocation ->
+                                new LmdbInstance.BatchPutResult(
+                                        ((List<?>) invocation.getArgument(0)).size(),
+                                        LmdbInstance.PutStatus.SUCCESS));
         byte[] markerBytes = new byte[] {1};
         lenient().when(lmdbInstance.get(any())).thenReturn(markerBytes);
     }
@@ -73,7 +82,9 @@ class TxnOrchestratorFactoryTest {
         @DisplayName("LEGACY engine: factory creates orchestrator, begin->commit succeeds")
         void testLegacyEngineFactoryCreatesOrchestratorAndCommits() throws Exception {
             // Create orchestrator via factory
-            TxnEngineConfig config = TxnEngineConfig.legacy();
+            TxnEngineConfig config =
+                    new TxnEngineConfig(
+                            TxnEngineConfig.Engine.LEGACY, 300_000L, TxnEngineConfig.WalMode.NONE);
             TxnOrchestrator orchestrator =
                     TxnOrchestratorFactory.create(
                             config, metastore, lmdbInstance, CATALOG, DATABASE, TABLE);
@@ -97,7 +108,7 @@ class TxnOrchestratorFactoryTest {
         @Test
         @DisplayName("PLAN_A engine: factory creates orchestrator with Metastore clock")
         void testPlanAEngineFactoryCreatesOrchestratorWithMetastoreClock() throws Exception {
-            TxnEngineConfig config = TxnEngineConfig.planA();
+            TxnEngineConfig config = TxnEngineConfig.planAWithWalMode(TxnEngineConfig.WalMode.NONE);
             TxnOrchestrator orchestrator =
                     TxnOrchestratorFactory.create(
                             config, metastore, lmdbInstance, CATALOG, DATABASE, TABLE);
@@ -131,7 +142,9 @@ class TxnOrchestratorFactoryTest {
         @Test
         @DisplayName("multiple orchestrators from factory operate independently")
         void testMultipleOrchestratorsOperateIndependently() throws Exception {
-            TxnEngineConfig config = TxnEngineConfig.legacy();
+            TxnEngineConfig config =
+                    new TxnEngineConfig(
+                            TxnEngineConfig.Engine.LEGACY, 300_000L, TxnEngineConfig.WalMode.NONE);
 
             TxnOrchestrator orch1 =
                     TxnOrchestratorFactory.create(
@@ -154,7 +167,9 @@ class TxnOrchestratorFactoryTest {
         @Test
         @DisplayName("LEGACY clock produces monotonic txnIds across multiple transactions")
         void testLegacyClockProducesMonotonicTxnIds() throws Exception {
-            TxnEngineConfig config = TxnEngineConfig.legacy();
+            TxnEngineConfig config =
+                    new TxnEngineConfig(
+                            TxnEngineConfig.Engine.LEGACY, 300_000L, TxnEngineConfig.WalMode.NONE);
             TxnOrchestrator orchestrator =
                     TxnOrchestratorFactory.create(
                             config, metastore, lmdbInstance, CATALOG, DATABASE, TABLE);
@@ -177,13 +192,12 @@ class TxnOrchestratorFactoryTest {
     class Recovery {
 
         @Test
-        @DisplayName(
-                "LEGACY engine: recover returns no-state-found for committed txn (LEGACY has no WAL persistence)")
-        void testLegacyEngineRecoverResolvesCommittedTxn() throws Exception {
+        @DisplayName("LMDB_LOCAL: durable commit decision survives a missing LMDB marker")
+        void testLocalWalRecoverResolvesCommittedTxn() throws Exception {
             TxnEngineConfig config = TxnEngineConfig.legacy();
             TxnOrchestrator orchestrator =
                     TxnOrchestratorFactory.create(
-                            config, metastore, lmdbInstance, CATALOG, DATABASE, TABLE);
+                            config, metastore, lmdbInstance, CATALOG, DATABASE, TABLE, wal);
 
             TxnContext ctx = orchestrator.begin(Set.of(TABLE), IsolationLevel.READ_COMMITTED);
             long txnId = ctx.txnId();
@@ -195,12 +209,19 @@ class TxnOrchestratorFactoryTest {
             TxnResult result = orchestrator.commit(ctx);
             assertThat(result).isInstanceOf(TxnResult.CommitOk.class);
 
-            // LEGACY mode uses InMemoryTxnWALWriter — no persistence,
-            // so recover returns no-state-found even for committed txns.
-            // Override the lenient mock: commit marker is not persisted in LEGACY.
-            when(lmdbInstance.get(any())).thenReturn(null);
+            verify(wal, atLeastOnce()).append(any(), eq(true));
+            assertThat(orchestrator.recover(txnId)).isEqualTo("already-committed:" + txnId);
+
+            byte[] decisionKey =
+                    io.github.rawwise.engine.txn.record.TxnCommitRecord.buildMetastoreKey(
+                            CATALOG, DATABASE, TABLE, txnId);
+            byte[] decision = metastore.get(decisionKey).orElseThrow();
+            // A missing data marker cannot revoke the existing irreversible decision.
+            lenient().when(lmdbInstance.get(any())).thenReturn(null);
             String recoveryStatus = orchestrator.recover(txnId);
-            assertThat(recoveryStatus).isEqualTo("no-state-found:" + txnId);
+            assertThat(recoveryStatus).isEqualTo("already-committed:" + txnId);
+            assertThat(metastore.get(decisionKey).orElseThrow()).isEqualTo(decision);
+            assertThat(orchestrator.pointReadAtSnapshot(TABLE, key, txnId)).hasValue(value);
         }
     }
 
@@ -222,7 +243,9 @@ class TxnOrchestratorFactoryTest {
         @Test
         @DisplayName("factory creates working orchestrator for empty table transaction")
         void testEmptyTableTransactionViaFactory() throws Exception {
-            TxnEngineConfig config = TxnEngineConfig.legacy();
+            TxnEngineConfig config =
+                    new TxnEngineConfig(
+                            TxnEngineConfig.Engine.LEGACY, 300_000L, TxnEngineConfig.WalMode.NONE);
             TxnOrchestrator orchestrator =
                     TxnOrchestratorFactory.create(
                             config, metastore, lmdbInstance, CATALOG, DATABASE, TABLE);

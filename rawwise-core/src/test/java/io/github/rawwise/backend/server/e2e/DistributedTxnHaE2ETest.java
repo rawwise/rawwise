@@ -3,6 +3,7 @@ package io.github.rawwise.backend.server.e2e;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 import io.github.rawwise.backend.executor.service.TxnCoordinatorGrpcService;
 import io.github.rawwise.backend.routing.InMemoryRoutingCoordinator;
@@ -16,6 +17,8 @@ import io.github.rawwise.backend.server.ha.BackendServerHaCoordinator;
 import io.github.rawwise.backend.server.txn.BatchRecoveryExecutor;
 import io.github.rawwise.backend.server.txn.DefaultServerTxnCoordinator;
 import io.github.rawwise.backend.server.txn.RecoveryDecision;
+import io.github.rawwise.backend.wal.WAL;
+import io.github.rawwise.backend.wal.WALConfig;
 import io.github.rawwise.engine.storage.LmdbInstance;
 import io.github.rawwise.engine.txn.RecordHeaderProbe;
 import io.github.rawwise.engine.txn.ShardVersionTracker;
@@ -25,7 +28,6 @@ import io.github.rawwise.engine.txn.ingest.CommitLedger;
 import io.github.rawwise.engine.txn.ingest.LeaseInfo;
 import io.github.rawwise.engine.txn.ingest.MetastoreCommitLedgerStore;
 import io.github.rawwise.engine.txn.ingest.MetastoreGlobalCommitMarkerStore;
-import io.github.rawwise.engine.txn.orchestrate.TxnOrchestrator;
 import io.github.rawwise.engine.txn.orchestrate.TxnOrchestratorFactory;
 import io.github.rawwise.engine.txn.orchestrate.TxnOrchestratorImpl;
 import io.github.rawwise.governance.config.TxnEngineConfig;
@@ -96,7 +98,10 @@ class DistributedTxnHaE2ETest {
     private MetastoreGlobalCommitMarkerStore globalCommitMarkerStore;
     private LmdbInstance lmdbA;
     private LmdbInstance lmdbB;
+    private WAL walA;
+    private WAL walB;
     private TxnOrchestratorImpl orchestratorA;
+    private TxnCoordinatorGrpcService serviceA;
     private TxnOrchestratorImpl orchestratorB;
     private Server grpcServerA;
     private Server grpcServerB;
@@ -105,8 +110,973 @@ class DistributedTxnHaE2ETest {
     private InMemoryShardRoutingTable routingTable;
     private RoutingCoordinator routingCoordinator;
 
+    @Test
+    void tableBoundNodeMustRejectUnroutedTransactionsBeforeBegin() throws Exception {
+        TxnCoordinatorGrpcService service =
+                new TxnCoordinatorGrpcService(
+                        orchestratorA, java.util.Set.of(TABLE_ID, "ha_test", "default.ha_test"));
+        String name = "bound-node-" + UUID.randomUUID();
+        Server server =
+                InProcessServerBuilder.forName(name)
+                        .directExecutor()
+                        .addService(service)
+                        .build()
+                        .start();
+        ManagedChannel channel = InProcessChannelBuilder.forName(name).directExecutor().build();
+        try {
+            var stub = TxnCoordinatorServiceGrpc.newBlockingStub(channel);
+            assertThatThrownBy(
+                            () ->
+                                    stub.beginTxn(
+                                            io.github.rawwise.txn.BeginTxnRequest.newBuilder()
+                                                    .addTableIds("csm_catalog.default.other_table")
+                                                    .setIsolationLevel("READ_COMMITTED")
+                                                    .build()))
+                    .isInstanceOfSatisfying(
+                            StatusRuntimeException.class,
+                            error ->
+                                    assertThat(error.getStatus().getCode())
+                                            .isEqualTo(io.grpc.Status.Code.FAILED_PRECONDITION));
+            assertThatThrownBy(
+                            () ->
+                                    stub.commitBatch(
+                                            io.github.rawwise.txn.CommitBatchRequest.newBuilder()
+                                                    .setTableId("csm_catalog.default.other_table")
+                                                    .setBatchId("wrong-table")
+                                                    .setExpectedShardCount(1)
+                                                    .build()))
+                    .isInstanceOfSatisfying(
+                            StatusRuntimeException.class,
+                            error ->
+                                    assertThat(error.getStatus().getCode())
+                                            .isEqualTo(io.grpc.Status.Code.FAILED_PRECONDITION));
+            for (String alias : java.util.List.of(TABLE_ID, "ha_test", "default.ha_test")) {
+                assertThat(
+                                stub.beginTxn(
+                                                io.github.rawwise.txn.BeginTxnRequest.newBuilder()
+                                                        .addTableIds(alias)
+                                                        .setIsolationLevel("READ_COMMITTED")
+                                                        .build())
+                                        .getTxnId())
+                        .isPositive();
+            }
+        } finally {
+            channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void abortBatchRpcReportsOnlyConfirmedAbortAsSuccess() throws Exception {
+        var orchestrator =
+                org.mockito.Mockito.mock(
+                        io.github.rawwise.engine.txn.orchestrate.TxnOrchestrator.class);
+        String name = "abort-results-" + UUID.randomUUID();
+        Server server =
+                InProcessServerBuilder.forName(name)
+                        .directExecutor()
+                        .addService(new TxnCoordinatorGrpcService(orchestrator))
+                        .build()
+                        .start();
+        ManagedChannel channel = InProcessChannelBuilder.forName(name).directExecutor().build();
+        try {
+            var stub = TxnCoordinatorServiceGrpc.newBlockingStub(channel);
+            var request =
+                    io.github.rawwise.txn.AbortBatchRequest.newBuilder()
+                            .setIdempotencyKey("abort-results")
+                            .build();
+            for (var result :
+                    java.util.List.of(
+                            new io.github.rawwise.engine.txn.state.TxnResult.AbortResult(
+                                    1, "cancelled"),
+                            new io.github.rawwise.engine.txn.state.TxnResult.CommitConflict(
+                                    "uncertain"),
+                            new io.github.rawwise.engine.txn.state.TxnResult.CommitOk(2),
+                            new io.github.rawwise.engine.txn.state.TxnResult.AlreadyCommitted(3))) {
+                org.mockito.Mockito.when(orchestrator.abortBatch("abort-results"))
+                        .thenReturn(result);
+                var response = stub.abortBatch(request);
+                assertThat(response.getSuccess())
+                        .as("result %s", result)
+                        .isEqualTo(
+                                result
+                                        instanceof
+                                        io.github.rawwise.engine.txn.state.TxnResult.AbortResult);
+                assertThat(response.getReason()).isNotBlank();
+            }
+            org.mockito.Mockito.when(orchestrator.abortBatch("abort-results")).thenReturn(null);
+            assertThat(stub.abortBatch(request).getSuccess()).isFalse();
+            org.mockito.Mockito.when(orchestrator.abortBatch("abort-results"))
+                    .thenThrow(new IllegalStateException("unknown outcome"));
+            assertThatThrownBy(() -> stub.abortBatch(request))
+                    .isInstanceOf(StatusRuntimeException.class);
+        } finally {
+            channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void beginTxnRequiresRoutedExecutor() throws Exception {
+        for (var coordinator :
+                java.util.List.of(
+                        new DefaultServerTxnCoordinator(Map.of(), routingCoordinator, 5),
+                        new DefaultServerTxnCoordinator(
+                                Map.of(EXEC_B, channelB), routingCoordinator, 5),
+                        new DefaultServerTxnCoordinator(
+                                Map.of(EXEC_A, channelA),
+                                new InMemoryRoutingCoordinator(new InMemoryShardRoutingTable()),
+                                5))) {
+            assertThatThrownBy(
+                            () ->
+                                    coordinator.beginTxn(
+                                            java.util.Set.of(TABLE_ID),
+                                            io.github.rawwise.engine.txn.IsolationLevel
+                                                    .READ_COMMITTED))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(activeTransactions(coordinator)).isEmpty();
+        }
+    }
+
+    @Test
+    void ordinaryTransactionMustCommitThroughRealNodeIdentity() {
+        var coordinator =
+                new DefaultServerTxnCoordinator(Map.of(EXEC_A, channelA), routingCoordinator, 5);
+        var handle =
+                coordinator.beginTxn(
+                        java.util.Set.of(TABLE_ID),
+                        io.github.rawwise.engine.txn.IsolationLevel.READ_COMMITTED);
+        assertThat(handle.nodeAssignments()).containsEntry(TABLE_ID, EXEC_A);
+        assertThat(coordinator.commitTxn(handle.txnId()))
+                .isInstanceOf(io.github.rawwise.engine.txn.state.TxnResult.CommitOk.class);
+    }
+
+    @Test
+    void recreatedCoordinatorDoesNotGuessExecutorForLostHandle() throws Exception {
+        var original =
+                new DefaultServerTxnCoordinator(Map.of(EXEC_A, channelA), routingCoordinator, 5);
+        var handle =
+                original.beginTxn(
+                        java.util.Set.of(TABLE_ID),
+                        io.github.rawwise.engine.txn.IsolationLevel.READ_COMMITTED);
+        var forbidden = org.mockito.Mockito.mock(io.grpc.ManagedChannel.class);
+        var recreated =
+                new DefaultServerTxnCoordinator(Map.of(EXEC_A, forbidden), routingCoordinator, 5);
+
+        var commit = recreated.commitTxn(handle.txnId());
+        var abort = recreated.abortTxn(handle.txnId());
+        org.mockito.Mockito.verifyNoInteractions(forbidden);
+        assertThat(commit.isSuccess()).isFalse();
+        assertThat(commit.isConflict()).isFalse();
+        assertThat(abort.isAborted()).isFalse();
+        assertThat(abort.isConflict()).isFalse();
+    }
+
+    @Test
+    void commitTxnWithoutExecutorPreservesRecoveryHandle() throws Exception {
+        var coordinator =
+                new DefaultServerTxnCoordinator(Map.of(EXEC_A, channelA), routingCoordinator, 5);
+        var handle =
+                coordinator.beginTxn(
+                        java.util.Set.of(TABLE_ID),
+                        io.github.rawwise.engine.txn.IsolationLevel.READ_COMMITTED);
+        var field = DefaultServerTxnCoordinator.class.getDeclaredField("executorStubs");
+        field.setAccessible(true);
+        ((Map<?, ?>) field.get(coordinator)).clear();
+
+        assertThat(coordinator.commitTxn(handle.txnId()).isConflict()).isFalse();
+        assertThat(activeTransactions(coordinator).containsKey(handle.txnId())).isTrue();
+    }
+
+    @Test
+    void remoteBeginIssuesRecoveryIdOnlyForAuthenticatedOptIn() throws Exception {
+        var coordinator =
+                new DefaultServerTxnCoordinator(
+                        Map.of(EXEC_A, channelA),
+                        routingCoordinator,
+                        5,
+                        commitLedgerStore,
+                        globalCommitMarkerStore,
+                        metastore);
+        var level = io.github.rawwise.engine.txn.IsolationLevel.READ_COMMITTED;
+        withRemoteClient(
+                coordinator,
+                "",
+                client -> {
+                    assertThatThrownBy(
+                                    () ->
+                                            client.beginRecoverableTxn(
+                                                    java.util.Set.of(TABLE_ID), level))
+                            .hasStackTraceContaining("UNAUTHENTICATED");
+                    return null;
+                });
+        withRemoteClient(
+                coordinator,
+                "alice",
+                client -> {
+                    var legacy = client.beginTxn(java.util.Set.of(TABLE_ID), level);
+                    assertThat(legacy.recoveryId()).isEmpty();
+                    assertThat(client.abortTxn(legacy.txnId()))
+                            .isInstanceOf(
+                                    io.github.rawwise.engine.txn.state.TxnResult.AbortResult.class);
+                    var recoverable = client.beginRecoverableTxn(java.util.Set.of(TABLE_ID), level);
+                    assertThat(recoverable.txnId()).isPositive();
+                    assertThat(recoverable.recoveryId()).isNotBlank();
+                    return null;
+                });
+    }
+
+    @Test
+    void remoteCommitResponseLostAfterLedgerWriteIsQueryableAfterRestart() throws Exception {
+        byte[] key = "recoverable-key".getBytes(StandardCharsets.UTF_8);
+        byte[] value = "recoverable-value".getBytes(StandardCharsets.UTF_8);
+        var drop = new java.util.concurrent.atomic.AtomicBoolean(true);
+        io.grpc.ServerInterceptor loseReply =
+                new io.grpc.ServerInterceptor() {
+                    @Override
+                    public <Q, R> io.grpc.ServerCall.Listener<Q> interceptCall(
+                            io.grpc.ServerCall<Q, R> call,
+                            io.grpc.Metadata headers,
+                            io.grpc.ServerCallHandler<Q, R> next) {
+                        if (!"CommitTxn".equals(call.getMethodDescriptor().getBareMethodName())
+                                || !drop.getAndSet(false)) return next.startCall(call, headers);
+                        return next.startCall(
+                                new io.grpc.ForwardingServerCall.SimpleForwardingServerCall<>(
+                                        call) {
+                                    @Override
+                                    public void sendMessage(R response) {
+                                        assertThat(
+                                                        ((io.github.rawwise.txn.CommitTxnResponse)
+                                                                        response)
+                                                                .getSuccess())
+                                                .isTrue();
+                                    }
+
+                                    @Override
+                                    public void close(
+                                            io.grpc.Status status, io.grpc.Metadata trailers) {
+                                        super.close(io.grpc.Status.UNAVAILABLE, trailers);
+                                    }
+                                },
+                                headers);
+                    }
+                };
+        var original =
+                new DefaultServerTxnCoordinator(
+                        Map.of(EXEC_A, channelA),
+                        routingCoordinator,
+                        5,
+                        commitLedgerStore,
+                        globalCommitMarkerStore,
+                        metastore);
+        var handle =
+                withRemoteClient(
+                        original,
+                        "alice",
+                        client -> {
+                            var tx =
+                                    client.beginRecoverableTxn(
+                                            java.util.Set.of(TABLE_ID),
+                                            io.github.rawwise.engine.txn.IsolationLevel
+                                                    .READ_COMMITTED);
+                            assertThat(tx.recoveryId()).isNotBlank();
+                            orchestratorA.recordWrite(
+                                    serviceA.getActiveContext(tx.txnId(), tx.recoveryId()),
+                                    TABLE_ID,
+                                    key,
+                                    value,
+                                    0);
+                            assertThat(client.commitTxn(tx))
+                                    .isInstanceOf(
+                                            io.github.rawwise.engine.txn.state.TxnResult
+                                                    .OutcomeUnknown.class);
+                            return tx;
+                        },
+                        loseReply);
+        assertThat(orchestratorA.pointReadAtSnapshot(TABLE_ID, key, handle.txnId()))
+                .hasValueSatisfying(actual -> assertThat(actual).isEqualTo(value));
+        var forbidden = org.mockito.Mockito.mock(ManagedChannel.class);
+        var restarted =
+                new DefaultServerTxnCoordinator(
+                        Map.of(EXEC_A, forbidden),
+                        routingCoordinator,
+                        5,
+                        commitLedgerStore,
+                        globalCommitMarkerStore,
+                        metastore);
+        withRemoteClient(
+                restarted,
+                "alice",
+                client -> {
+                    assertThat(client.queryTxnOutcome(handle.recoveryId()))
+                            .isEqualTo(
+                                    new io.github.rawwise.engine.txn.state.TxnResult.CommitOk(
+                                            handle.txnId()));
+                    assertThat(client.abortTxn(handle))
+                            .isInstanceOf(
+                                    io.github.rawwise.engine.txn.state.TxnResult.AlreadyCommitted
+                                            .class);
+                    assertThat(client.commitTxn(handle.txnId()))
+                            .isInstanceOf(
+                                    io.github.rawwise.engine.txn.state.TxnResult.OutcomeUnknown
+                                            .class);
+                    return null;
+                });
+        for (String outsider : java.util.List.of("bob", "alice-other-tenant")) {
+            withRemoteClient(
+                    restarted,
+                    outsider,
+                    client -> {
+                        assertThat(client.queryTxnOutcome(handle.recoveryId()))
+                                .isEqualTo(client.queryTxnOutcome(UUID.randomUUID().toString()));
+                        assertThat(client.commitTxn(handle))
+                                .isInstanceOf(
+                                        io.github.rawwise.engine.txn.state.TxnResult.OutcomeUnknown
+                                                .class);
+                        return null;
+                    });
+        }
+        org.mockito.Mockito.verifyNoInteractions(forbidden);
+    }
+
+    @Test
+    void failedOrAmbiguousOutcomeWriteNeverReissuesTerminalRpc() throws Exception {
+        var principal =
+                new io.github.rawwise.backend.server.auth.Principal(
+                        "alice", "tenant-a", null, java.util.Set.of());
+        for (boolean applied : new boolean[] {false, true}) {
+            var ledger = org.mockito.Mockito.spy(metastore);
+            org.mockito.Mockito.doAnswer(
+                            call -> {
+                                if (applied) call.callRealMethod();
+                                throw new java.io.IOException("lost CAS response");
+                            })
+                    .doCallRealMethod()
+                    .when(ledger)
+                    .compareAndSwap(
+                            org.mockito.ArgumentMatchers.anyList(),
+                            org.mockito.ArgumentMatchers.anyList());
+            var coordinator =
+                    new DefaultServerTxnCoordinator(
+                            Map.of(EXEC_A, channelA),
+                            routingCoordinator,
+                            5,
+                            commitLedgerStore,
+                            globalCommitMarkerStore,
+                            ledger);
+            var handle =
+                    coordinator.beginRecoverableTxn(
+                            java.util.Set.of(TABLE_ID),
+                            io.github.rawwise.engine.txn.IsolationLevel.READ_COMMITTED,
+                            principal);
+            assertThat(
+                            coordinator.finishRecoverableTxn(
+                                    handle.txnId(), handle.recoveryId(), principal, false))
+                    .isInstanceOf(
+                            io.github.rawwise.engine.txn.state.TxnResult.OutcomeUnknown.class);
+            var executorNotAvailable = org.mockito.Mockito.mock(ManagedChannel.class);
+            var restarted =
+                    new DefaultServerTxnCoordinator(
+                            Map.of(EXEC_A, executorNotAvailable),
+                            routingCoordinator,
+                            5,
+                            commitLedgerStore,
+                            globalCommitMarkerStore,
+                            metastore);
+            assertThat(restarted.queryTxnOutcome(handle.recoveryId(), principal).getOutcome())
+                    .isEqualTo(
+                            applied
+                                    ? io.github.rawwise.txn.TxnOutcome.TXN_OUTCOME_ABORTED
+                                    : io.github.rawwise.txn.TxnOutcome.TXN_OUTCOME_UNKNOWN);
+            org.mockito.Mockito.verifyNoInteractions(executorNotAvailable);
+            assertThat(
+                            coordinator.finishRecoverableTxn(
+                                    handle.txnId(), handle.recoveryId(), principal, true))
+                    .isInstanceOf(io.github.rawwise.engine.txn.state.TxnResult.AbortResult.class);
+            assertThat(restarted.queryTxnOutcome(handle.recoveryId(), principal).getOutcome())
+                    .isEqualTo(io.github.rawwise.txn.TxnOutcome.TXN_OUTCOME_ABORTED);
+        }
+    }
+
+    @Test
+    void concurrentFinishAndReusedNumericIdKeepIndependentOutcomes() throws Exception {
+        var finishes = new java.util.concurrent.atomic.AtomicInteger();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        String name = InProcessServerBuilder.generateName();
+        var executor =
+                InProcessServerBuilder.forName(name)
+                        .directExecutor()
+                        .addService(
+                                new TxnCoordinatorServiceGrpc.TxnCoordinatorServiceImplBase() {
+                                    @Override
+                                    public void getTxnRecoveryCapability(
+                                            io.github.rawwise.txn.TxnRecoveryCapabilityRequest
+                                                    request,
+                                            io.grpc.stub.StreamObserver<
+                                                            io.github.rawwise.txn
+                                                                    .TxnRecoveryCapabilityResponse>
+                                                    observer) {
+                                        observer.onNext(
+                                                io.github.rawwise.txn.TxnRecoveryCapabilityResponse
+                                                        .newBuilder()
+                                                        .setSupported(true)
+                                                        .build());
+                                        observer.onCompleted();
+                                    }
+
+                                    @Override
+                                    public void beginTxn(
+                                            io.github.rawwise.txn.BeginTxnRequest request,
+                                            io.grpc.stub.StreamObserver<
+                                                            io.github.rawwise.txn.BeginTxnResponse>
+                                                    observer) {
+                                        observer.onNext(
+                                                io.github.rawwise.txn.BeginTxnResponse.newBuilder()
+                                                        .setTxnId(42)
+                                                        .setRecoveryId(
+                                                                request.getExecutorRecoveryId())
+                                                        .build());
+                                        observer.onCompleted();
+                                    }
+
+                                    @Override
+                                    public void commitTxn(
+                                            io.github.rawwise.txn.CommitTxnRequest request,
+                                            io.grpc.stub.StreamObserver<
+                                                            io.github.rawwise.txn.CommitTxnResponse>
+                                                    observer) {
+                                        finishes.incrementAndGet();
+                                        entered.countDown();
+                                        try {
+                                            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+                                        } catch (InterruptedException e) {
+                                            Thread.currentThread().interrupt();
+                                            throw new AssertionError(e);
+                                        }
+                                        observer.onNext(
+                                                io.github.rawwise.txn.CommitTxnResponse.newBuilder()
+                                                        .setSuccess(true)
+                                                        .setOutcome(
+                                                                io.github.rawwise.txn.TxnOutcome
+                                                                        .TXN_OUTCOME_COMMITTED)
+                                                        .setCommitTs(42)
+                                                        .build());
+                                        observer.onCompleted();
+                                    }
+
+                                    @Override
+                                    public void abortTxn(
+                                            io.github.rawwise.txn.AbortTxnRequest request,
+                                            io.grpc.stub.StreamObserver<
+                                                            io.github.rawwise.txn.AbortTxnResponse>
+                                                    observer) {
+                                        finishes.incrementAndGet();
+                                        observer.onNext(
+                                                io.github.rawwise.txn.AbortTxnResponse.newBuilder()
+                                                        .setSuccess(true)
+                                                        .setOutcome(
+                                                                io.github.rawwise.txn.TxnOutcome
+                                                                        .TXN_OUTCOME_ABORTED)
+                                                        .build());
+                                        observer.onCompleted();
+                                    }
+                                })
+                        .build()
+                        .start();
+        var channel = InProcessChannelBuilder.forName(name).directExecutor().build();
+        try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var coordinator =
+                    new DefaultServerTxnCoordinator(
+                            Map.of(EXEC_A, channel),
+                            routingCoordinator,
+                            5,
+                            commitLedgerStore,
+                            globalCommitMarkerStore,
+                            metastore);
+            var owner =
+                    new io.github.rawwise.backend.server.auth.Principal(
+                            "alice", "tenant-a", null, java.util.Set.of());
+            var level = io.github.rawwise.engine.txn.IsolationLevel.READ_COMMITTED;
+            var first = coordinator.beginRecoverableTxn(java.util.Set.of(TABLE_ID), level, owner);
+            var second = coordinator.beginRecoverableTxn(java.util.Set.of(TABLE_ID), level, owner);
+            assertThat(first.txnId()).isEqualTo(second.txnId());
+            assertThat(first.recoveryId()).isNotEqualTo(second.recoveryId());
+            var commit =
+                    pool.submit(
+                            () ->
+                                    coordinator.finishRecoverableTxn(
+                                            first.txnId(), first.recoveryId(), owner, true));
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            var abort =
+                    pool.submit(
+                            () ->
+                                    coordinator.finishRecoverableTxn(
+                                            first.txnId(), first.recoveryId(), owner, false));
+            release.countDown();
+            assertThat(commit.get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(io.github.rawwise.engine.txn.state.TxnResult.CommitOk.class);
+            assertThat(abort.get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(
+                            io.github.rawwise.engine.txn.state.TxnResult.AlreadyCommitted.class);
+            assertThat(finishes.get()).isEqualTo(1);
+            assertThat(
+                            coordinator.finishRecoverableTxn(
+                                    second.txnId(), second.recoveryId(), owner, false))
+                    .isInstanceOf(io.github.rawwise.engine.txn.state.TxnResult.AbortResult.class);
+            assertThat(coordinator.queryTxnOutcome(first.recoveryId(), owner).getOutcome())
+                    .isEqualTo(io.github.rawwise.txn.TxnOutcome.TXN_OUTCOME_COMMITTED);
+            assertThat(coordinator.queryTxnOutcome(second.recoveryId(), owner).getOutcome())
+                    .isEqualTo(io.github.rawwise.txn.TxnOutcome.TXN_OUTCOME_ABORTED);
+            assertThat(finishes.get()).isEqualTo(2);
+        } finally {
+            channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            executor.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void legacyCoordinatorIsRejectedBeforeBegin() throws Exception {
+        var legacy =
+                org.mockito.Mockito.mock(
+                        TxnCoordinatorServiceGrpc.TxnCoordinatorServiceImplBase.class,
+                        org.mockito.Mockito.CALLS_REAL_METHODS);
+        String name = InProcessServerBuilder.generateName();
+        var server =
+                InProcessServerBuilder.forName(name)
+                        .directExecutor()
+                        .addService(legacy)
+                        .build()
+                        .start();
+        var channel = InProcessChannelBuilder.forName(name).directExecutor().build();
+        try (var client = new io.github.rawwise.frontend.backend.GrpcBackendClient(channel, 5)) {
+            assertThatThrownBy(
+                            () ->
+                                    client.beginRecoverableTxn(
+                                            java.util.Set.of(TABLE_ID),
+                                            io.github.rawwise.engine.txn.IsolationLevel
+                                                    .READ_COMMITTED))
+                    .hasStackTraceContaining("UNIMPLEMENTED");
+            org.mockito.Mockito.verify(legacy, org.mockito.Mockito.never())
+                    .beginTxn(
+                            org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+        } finally {
+            server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private <T> T withRemoteClient(
+            DefaultServerTxnCoordinator coordinator,
+            String token,
+            java.util.function.Function<io.github.rawwise.frontend.backend.GrpcBackendClient, T>
+                    action,
+            io.grpc.ServerInterceptor... interceptors)
+            throws Exception {
+        var auth =
+                new io.github.rawwise.backend.server.auth.AuthServerInterceptor(
+                        new io.github.rawwise.backend.server.auth.TokenValidator() {
+                            @Override
+                            public boolean validate(String value) {
+                                return !value.isBlank();
+                            }
+
+                            @Override
+                            public io.github.rawwise.backend.server.auth.Principal extractPrincipal(
+                                    String value) {
+                                return new io.github.rawwise.backend.server.auth.Principal(
+                                        value.equals("alice-other-tenant") ? "alice" : value,
+                                        value.equals("alice-other-tenant")
+                                                ? "tenant-b"
+                                                : "tenant-a",
+                                        null,
+                                        java.util.Set.of());
+                            }
+                        });
+        String name = InProcessServerBuilder.generateName();
+        var builder =
+                InProcessServerBuilder.forName(name)
+                        .directExecutor()
+                        .addService(
+                                new io.github.rawwise.backend.server.txn
+                                        .ServerTxnCoordinatorGrpcService(coordinator));
+        for (var interceptor : interceptors) builder.intercept(interceptor);
+        var server = builder.intercept(auth).build().start();
+        var metadata = new io.grpc.Metadata();
+        metadata.put(
+                io.grpc.Metadata.Key.of("authorization", io.grpc.Metadata.ASCII_STRING_MARSHALLER),
+                token);
+        var channel =
+                InProcessChannelBuilder.forName(name)
+                        .directExecutor()
+                        .intercept(io.grpc.stub.MetadataUtils.newAttachHeadersInterceptor(metadata))
+                        .build();
+        try (var client = new io.github.rawwise.frontend.backend.GrpcBackendClient(channel, 5)) {
+            return action.apply(client);
+        } finally {
+            server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void committedTransactionWithLostResponseCanBeRetried() throws Exception {
+        var dropFirst = new java.util.concurrent.atomic.AtomicBoolean(true);
+        io.grpc.ServerInterceptor loseCommitResponse =
+                new io.grpc.ServerInterceptor() {
+                    @Override
+                    public <ReqT, RespT> io.grpc.ServerCall.Listener<ReqT> interceptCall(
+                            io.grpc.ServerCall<ReqT, RespT> call,
+                            io.grpc.Metadata headers,
+                            io.grpc.ServerCallHandler<ReqT, RespT> next) {
+                        boolean drop =
+                                call.getMethodDescriptor().getBareMethodName().equals("CommitTxn")
+                                        && dropFirst.getAndSet(false);
+                        return next.startCall(
+                                new io.grpc.ForwardingServerCall.SimpleForwardingServerCall<>(
+                                        call) {
+                                    @Override
+                                    public void sendMessage(RespT message) {
+                                        if (!drop) super.sendMessage(message);
+                                    }
+
+                                    @Override
+                                    public void close(
+                                            io.grpc.Status status, io.grpc.Metadata trailers) {
+                                        super.close(
+                                                drop
+                                                        ? io.grpc.Status.UNAVAILABLE
+                                                                .withDescription(
+                                                                        "response lost after commit")
+                                                        : status,
+                                                trailers);
+                                    }
+                                },
+                                headers);
+                    }
+                };
+        var service = new TxnCoordinatorGrpcService(orchestratorA);
+        withTransactionService(
+                io.grpc.ServerInterceptors.intercept(service, loseCommitResponse),
+                coordinator -> {
+                    var handle =
+                            coordinator.beginTxn(
+                                    java.util.Set.of(TABLE_ID),
+                                    io.github.rawwise.engine.txn.IsolationLevel.READ_COMMITTED);
+                    byte[] key = "lost-response-key".getBytes(StandardCharsets.UTF_8);
+                    byte[] value = "committed-value".getBytes(StandardCharsets.UTF_8);
+                    orchestratorA.recordWrite(
+                            service.getActiveContext(handle.txnId()), TABLE_ID, key, value, 0);
+                    var outcome = coordinator.commitTxn(handle.txnId());
+                    assertThat(outcome.isSuccess()).isFalse();
+                    assertThat(outcome.isConflict()).isFalse();
+                    byte[] committedBytes = lmdbA.get(key);
+                    assertThat(committedBytes).isNotNull();
+                    assertThat(orchestratorA.pointReadAtSnapshot(TABLE_ID, key, handle.txnId()))
+                            .hasValueSatisfying(actual -> assertThat(actual).isEqualTo(value));
+                    assertThat(orchestratorA.retryCommit(handle.txnId()))
+                            .hasValueSatisfying(
+                                    result ->
+                                            assertThat(result)
+                                                    .isInstanceOf(
+                                                            io.github.rawwise.engine.txn.state
+                                                                    .TxnResult.AlreadyCommitted
+                                                                    .class));
+                    assertThat(activeTransactions(coordinator).containsKey(handle.txnId()))
+                            .isTrue();
+                    assertThat(coordinator.abortTxn(handle.txnId()))
+                            .isNotInstanceOf(
+                                    io.github.rawwise.engine.txn.state.TxnResult.AbortResult.class);
+                    assertThat(activeTransactions(coordinator).containsKey(handle.txnId()))
+                            .isTrue();
+                    assertThat(coordinator.commitTxn(handle.txnId()))
+                            .isInstanceOf(
+                                    io.github.rawwise.engine.txn.state.TxnResult.CommitOk.class);
+                    assertThat(activeTransactions(coordinator)).isEmpty();
+                    assertThat(lmdbA.get(key)).isEqualTo(committedBytes);
+                });
+    }
+
+    @Test
+    void abortedTransactionWithLostResponseCanBeRetried() throws Exception {
+        var dropFirst = new java.util.concurrent.atomic.AtomicBoolean(true);
+        io.grpc.ServerInterceptor loseAbortResponse =
+                new io.grpc.ServerInterceptor() {
+                    @Override
+                    public <ReqT, RespT> io.grpc.ServerCall.Listener<ReqT> interceptCall(
+                            io.grpc.ServerCall<ReqT, RespT> call,
+                            io.grpc.Metadata headers,
+                            io.grpc.ServerCallHandler<ReqT, RespT> next) {
+                        boolean drop =
+                                call.getMethodDescriptor().getBareMethodName().equals("AbortTxn")
+                                        && dropFirst.getAndSet(false);
+                        return next.startCall(
+                                new io.grpc.ForwardingServerCall.SimpleForwardingServerCall<>(
+                                        call) {
+                                    @Override
+                                    public void sendMessage(RespT message) {
+                                        if (!drop) super.sendMessage(message);
+                                    }
+
+                                    @Override
+                                    public void close(
+                                            io.grpc.Status status, io.grpc.Metadata trailers) {
+                                        super.close(
+                                                drop
+                                                        ? io.grpc.Status.UNAVAILABLE
+                                                                .withDescription(
+                                                                        "response lost after abort")
+                                                        : status,
+                                                trailers);
+                                    }
+                                },
+                                headers);
+                    }
+                };
+        var service = new TxnCoordinatorGrpcService(orchestratorA);
+        withTransactionService(
+                io.grpc.ServerInterceptors.intercept(service, loseAbortResponse),
+                coordinator -> {
+                    var handle =
+                            coordinator.beginTxn(
+                                    java.util.Set.of(TABLE_ID),
+                                    io.github.rawwise.engine.txn.IsolationLevel.READ_COMMITTED);
+                    byte[] key = "aborted-key".getBytes(StandardCharsets.UTF_8);
+                    orchestratorA.recordWrite(
+                            service.getActiveContext(handle.txnId()),
+                            TABLE_ID,
+                            key,
+                            "uncommitted".getBytes(StandardCharsets.UTF_8),
+                            0);
+                    assertThat(coordinator.abortTxn(handle.txnId()))
+                            .isNotInstanceOf(
+                                    io.github.rawwise.engine.txn.state.TxnResult.AbortResult.class);
+                    assertThat(service.getActiveContext(handle.txnId())).isNull();
+                    assertThat(activeTransactions(coordinator).containsKey(handle.txnId()))
+                            .isTrue();
+                    assertThat(coordinator.abortTxn(handle.txnId()))
+                            .isInstanceOf(
+                                    io.github.rawwise.engine.txn.state.TxnResult.AbortResult.class);
+                    assertThat(activeTransactions(coordinator)).isEmpty();
+                    assertThat(lmdbA.get(key)).isNull();
+                });
+    }
+
+    @Test
+    void abortRetryAfterExecutorRecreationRequiresDurableAbortEvidence() throws Exception {
+        var request =
+                io.github.rawwise.txn.BeginTxnRequest.newBuilder()
+                        .addTableIds(TABLE_ID)
+                        .setIsolationLevel("READ_COMMITTED")
+                        .build();
+        var stub = TxnCoordinatorServiceGrpc.newBlockingStub(channelA);
+        long abortedId = stub.beginTxn(request).getTxnId();
+        long committedId = stub.beginTxn(request).getTxnId();
+        long activeId = stub.beginTxn(request).getTxnId();
+        assertThat(
+                        stub.abortTxn(
+                                        io.github.rawwise.txn.AbortTxnRequest.newBuilder()
+                                                .setTxnId(abortedId)
+                                                .build())
+                                .getSuccess())
+                .isTrue();
+        assertThat(
+                        stub.commitTxn(
+                                        io.github.rawwise.txn.CommitTxnRequest.newBuilder()
+                                                .setTxnId(committedId)
+                                                .build())
+                                .getSuccess())
+                .isTrue();
+        var recreated =
+                (TxnOrchestratorImpl)
+                        TxnOrchestratorFactory.create(
+                                TxnEngineConfig.planA(),
+                                metastore,
+                                lmdbA,
+                                CATALOG,
+                                DATABASE,
+                                TABLE,
+                                walA,
+                                new ShardVersionTracker(
+                                        0, new AtomicLongClock(0), RecordHeaderProbe.NOOP));
+        try {
+            var observer = org.mockito.Mockito.mock(io.grpc.stub.StreamObserver.class);
+            var service = new TxnCoordinatorGrpcService(recreated);
+            service.abortTxn(
+                    io.github.rawwise.txn.AbortTxnRequest.newBuilder().setTxnId(abortedId).build(),
+                    observer);
+            var response =
+                    org.mockito.ArgumentCaptor.forClass(
+                            io.github.rawwise.txn.AbortTxnResponse.class);
+            org.mockito.Mockito.verify(observer).onNext(response.capture());
+            assertThat(response.getValue().getSuccess()).isTrue();
+            for (long id : new long[] {committedId, activeId, Long.MAX_VALUE}) {
+                var rejected = org.mockito.Mockito.mock(io.grpc.stub.StreamObserver.class);
+                service.abortTxn(
+                        io.github.rawwise.txn.AbortTxnRequest.newBuilder().setTxnId(id).build(),
+                        rejected);
+                org.mockito.Mockito.verify(rejected).onNext(response.capture());
+                assertThat(response.getValue().getSuccess()).as("txnId %s", id).isFalse();
+            }
+        } finally {
+            recreated.stopCleanup();
+        }
+    }
+
+    @Test
+    void abortTxnRequiresConfirmationAndCanRetryRejectedOrFailedAbort() throws Exception {
+        var orchestrator =
+                org.mockito.Mockito.mock(
+                        io.github.rawwise.engine.txn.orchestrate.TxnOrchestrator.class);
+        var ctx =
+                orchestratorA.begin(
+                        java.util.Set.of(TABLE_ID),
+                        io.github.rawwise.engine.txn.IsolationLevel.READ_COMMITTED);
+        org.mockito.Mockito.when(
+                        orchestrator.begin(
+                                org.mockito.ArgumentMatchers.anySet(),
+                                org.mockito.ArgumentMatchers.any()))
+                .thenReturn(ctx);
+        org.mockito.Mockito.when(orchestrator.abort(ctx))
+                .thenReturn(
+                        new io.github.rawwise.engine.txn.state.TxnResult.CommitConflict(
+                                "requires recovery"))
+                .thenThrow(new IllegalStateException("transport failed"))
+                .thenReturn(
+                        new io.github.rawwise.engine.txn.state.TxnResult.AbortResult(
+                                ctx.txnId(), "aborted"));
+        withTransactionService(
+                new TxnCoordinatorGrpcService(orchestrator).bindService(),
+                coordinator -> {
+                    var handle =
+                            coordinator.beginTxn(
+                                    java.util.Set.of(TABLE_ID),
+                                    io.github.rawwise.engine.txn.IsolationLevel.READ_COMMITTED);
+                    for (int i = 0; i < 2; i++) {
+                        assertThat(coordinator.abortTxn(handle.txnId()))
+                                .isInstanceOf(
+                                        io.github.rawwise.engine.txn.state.TxnResult.OutcomeUnknown
+                                                .class);
+                        assertThat(activeTransactions(coordinator).containsKey(handle.txnId()))
+                                .isTrue();
+                    }
+                    assertThat(coordinator.abortTxn(handle.txnId()))
+                            .isInstanceOf(
+                                    io.github.rawwise.engine.txn.state.TxnResult.AbortResult.class);
+                    assertThat(activeTransactions(coordinator)).isEmpty();
+                    assertThat(coordinator.abortTxn(handle.txnId()))
+                            .isNotInstanceOf(
+                                    io.github.rawwise.engine.txn.state.TxnResult.AbortResult.class);
+                    org.mockito.Mockito.verify(orchestrator, org.mockito.Mockito.times(3))
+                            .abort(ctx);
+                });
+    }
+
+    @Test
+    void abortTxnWithoutExecutorPreservesRecoveryHandle() throws Exception {
+        var coordinator =
+                new DefaultServerTxnCoordinator(Map.of(EXEC_A, channelA), routingCoordinator, 5);
+        var handle =
+                coordinator.beginTxn(
+                        java.util.Set.of(TABLE_ID),
+                        io.github.rawwise.engine.txn.IsolationLevel.READ_COMMITTED);
+        var field = DefaultServerTxnCoordinator.class.getDeclaredField("executorStubs");
+        field.setAccessible(true);
+        ((Map<?, ?>) field.get(coordinator)).clear();
+        assertThat(coordinator.abortTxn(handle.txnId()).isConflict()).isFalse();
+        assertThat(activeTransactions(coordinator).containsKey(handle.txnId())).isTrue();
+        assertThat(coordinator.abortTxn(Long.MAX_VALUE))
+                .isNotInstanceOf(io.github.rawwise.engine.txn.state.TxnResult.AbortResult.class);
+    }
+
+    @Test
+    void unknownCommitRetainsExecutorContextForAbort() throws Exception {
+        var orchestrator =
+                org.mockito.Mockito.mock(
+                        io.github.rawwise.engine.txn.orchestrate.TxnOrchestrator.class);
+        var ctx =
+                orchestratorA.begin(
+                        java.util.Set.of(TABLE_ID),
+                        io.github.rawwise.engine.txn.IsolationLevel.READ_COMMITTED);
+        org.mockito.Mockito.when(
+                        orchestrator.begin(
+                                org.mockito.ArgumentMatchers.anySet(),
+                                org.mockito.ArgumentMatchers.any()))
+                .thenReturn(ctx);
+        org.mockito.Mockito.when(orchestrator.commit(ctx))
+                .thenReturn(
+                        new io.github.rawwise.engine.txn.state.TxnResult.OutcomeUnknown(
+                                "requires recovery"));
+        org.mockito.Mockito.when(orchestrator.abort(ctx))
+                .thenReturn(
+                        new io.github.rawwise.engine.txn.state.TxnResult.AbortResult(
+                                ctx.txnId(), "aborted"));
+        withTransactionService(
+                new TxnCoordinatorGrpcService(orchestrator).bindService(),
+                coordinator -> {
+                    var handle =
+                            coordinator.beginTxn(
+                                    java.util.Set.of(TABLE_ID),
+                                    io.github.rawwise.engine.txn.IsolationLevel.READ_COMMITTED);
+                    assertThat(coordinator.commitTxn(handle.txnId()))
+                            .isInstanceOf(
+                                    io.github.rawwise.engine.txn.state.TxnResult.OutcomeUnknown
+                                            .class);
+                    assertThat(activeTransactions(coordinator).containsKey(handle.txnId()))
+                            .isTrue();
+                    assertThat(coordinator.abortTxn(handle.txnId()))
+                            .isInstanceOf(
+                                    io.github.rawwise.engine.txn.state.TxnResult.AbortResult.class);
+                    org.mockito.Mockito.verify(orchestrator).abort(ctx);
+                });
+    }
+
+    @FunctionalInterface
+    private interface TransactionScenario {
+        void run(DefaultServerTxnCoordinator coordinator) throws Exception;
+    }
+
+    private void withTransactionService(
+            io.grpc.ServerServiceDefinition service, TransactionScenario scenario)
+            throws Exception {
+        String name = "txn-outcome-" + UUID.randomUUID();
+        Server server =
+                InProcessServerBuilder.forName(name)
+                        .directExecutor()
+                        .addService(service)
+                        .build()
+                        .start();
+        ManagedChannel channel = InProcessChannelBuilder.forName(name).directExecutor().build();
+        try {
+            scenario.run(
+                    new DefaultServerTxnCoordinator(
+                            Map.of(EXEC_A, channel), routingCoordinator, 5));
+        } finally {
+            channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static Map<?, ?> activeTransactions(DefaultServerTxnCoordinator coordinator)
+            throws Exception {
+        var field = DefaultServerTxnCoordinator.class.getDeclaredField("activeTxns");
+        field.setAccessible(true);
+        return (Map<?, ?>) field.get(coordinator);
+    }
+
     @BeforeEach
     void setUp() throws Exception {
+        try {
+            initializeNodes();
+        } catch (Exception | AssertionError failure) {
+            try {
+                tearDown();
+            } catch (Throwable cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
+    }
+
+    private void initializeNodes() throws Exception {
         metastore = new InMemoryMetastore();
         byte[] clockKey =
                 String.format("/logical_clock/%s/%s/%s", CATALOG, DATABASE, TABLE)
@@ -126,46 +1096,45 @@ class DistributedTxnHaE2ETest {
         ShardVersionTracker trackerB =
                 new ShardVersionTracker(0, new AtomicLongClock(0), RecordHeaderProbe.NOOP);
 
-        TxnOrchestrator orchA =
-                TxnOrchestratorFactory.create(
-                        TxnEngineConfig.planA(),
-                        metastore,
-                        lmdbA,
-                        CATALOG,
-                        DATABASE,
-                        TABLE,
-                        null,
-                        trackerA);
-        TxnOrchestrator orchB =
-                TxnOrchestratorFactory.create(
-                        TxnEngineConfig.planA(),
-                        metastore,
-                        lmdbB,
-                        CATALOG,
-                        DATABASE,
-                        TABLE,
-                        null,
-                        trackerB);
-        orchestratorA = (TxnOrchestratorImpl) orchA;
-        orchestratorB = (TxnOrchestratorImpl) orchB;
+        walA = new WAL(new WALConfig(dirA.resolve("wal").toString(), "ha-a", 1048576L, true, 1024));
+        await().atMost(5, TimeUnit.SECONDS).until(walA::isRunning);
+        walB = new WAL(new WALConfig(dirB.resolve("wal").toString(), "ha-b", 1048576L, true, 1024));
+        await().atMost(5, TimeUnit.SECONDS).until(walB::isRunning);
 
-        TxnCoordinatorGrpcService serviceA = new TxnCoordinatorGrpcService(orchestratorA);
+        orchestratorA =
+                (TxnOrchestratorImpl)
+                        TxnOrchestratorFactory.create(
+                                TxnEngineConfig.planA(),
+                                metastore,
+                                lmdbA,
+                                CATALOG,
+                                DATABASE,
+                                TABLE,
+                                walA,
+                                trackerA);
+        orchestratorB =
+                (TxnOrchestratorImpl)
+                        TxnOrchestratorFactory.create(
+                                TxnEngineConfig.planA(),
+                                metastore,
+                                lmdbB,
+                                CATALOG,
+                                DATABASE,
+                                TABLE,
+                                walB,
+                                trackerB);
+
+        serviceA = new TxnCoordinatorGrpcService(orchestratorA);
         TxnCoordinatorGrpcService serviceB = new TxnCoordinatorGrpcService(orchestratorB);
 
         String nameA = "ha-A-" + UUID.randomUUID();
         String nameB = "ha-B-" + UUID.randomUUID();
         grpcServerA =
-                InProcessServerBuilder.forName(nameA)
-                        .directExecutor()
-                        .addService(serviceA)
-                        .build()
-                        .start();
+                InProcessServerBuilder.forName(nameA).directExecutor().addService(serviceA).build();
+        grpcServerA.start();
         grpcServerB =
-                InProcessServerBuilder.forName(nameB)
-                        .directExecutor()
-                        .addService(serviceB)
-                        .build()
-                        .start();
+                InProcessServerBuilder.forName(nameB).directExecutor().addService(serviceB).build();
+        grpcServerB.start();
         channelA = InProcessChannelBuilder.forName(nameA).directExecutor().build();
         channelB = InProcessChannelBuilder.forName(nameB).directExecutor().build();
 
@@ -185,16 +1154,187 @@ class DistributedTxnHaE2ETest {
                 new ShardAssignment(new ShardId(1), slotB, EXEC_B, RoutingEpoch.initial()));
     }
 
+    @Test
+    void batchWithMissingShardAssignmentMustNotReportCommitSuccess() throws Exception {
+        var partialRouting =
+                org.mockito.Mockito.mock(
+                        io.github.rawwise.backend.routing.RoutingCoordinator.class);
+        org.mockito.Mockito.when(partialRouting.lookupOwner(org.mockito.ArgumentMatchers.any()))
+                .thenAnswer(
+                        call -> {
+                            ShardId shardId = call.getArgument(0);
+                            return shardId.value() < 2
+                                    ? routingCoordinator.lookupOwner(shardId)
+                                    : null;
+                        });
+        var coordinator =
+                new DefaultServerTxnCoordinator(
+                        Map.of(EXEC_A, channelA, EXEC_B, channelB),
+                        partialRouting,
+                        5,
+                        commitLedgerStore,
+                        globalCommitMarkerStore);
+        String batchId = "missing-shard-" + UUID.randomUUID();
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> coordinator.beginBatch(TABLE_ID, batchId, 3))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(commitLedgerStore.load(batchId)).isEmpty();
+    }
+
+    @Test
+    void crossShardBatchWithoutDurableLedgerMustBeRejectedBeforeShardCommit() {
+        var coordinator =
+                new DefaultServerTxnCoordinator(
+                        Map.of(EXEC_A, channelA, EXEC_B, channelB), routingCoordinator, 5);
+        String batchId = "unledgered-" + UUID.randomUUID();
+        coordinator.beginBatch(TABLE_ID, batchId, 2);
+
+        io.github.rawwise.engine.txn.state.TxnResult result = coordinator.commitBatch(batchId);
+
+        assertThat(result)
+                .isInstanceOfSatisfying(
+                        io.github.rawwise.engine.txn.state.TxnResult.CommitConflict.class,
+                        conflict -> assertThat(conflict.reason()).contains("visibility"));
+        assertThat(lmdbA.get(("pk-" + batchId).getBytes(StandardCharsets.UTF_8))).isNull();
+        assertThat(lmdbB.get(("pk-" + batchId).getBytes(StandardCharsets.UTF_8))).isNull();
+    }
+
+    @Test
+    void missingGlobalLedgerMustNotInferAbortFromUnknownNodes() {
+        var coordinator =
+                new DefaultServerTxnCoordinator(
+                        Map.of(EXEC_A, channelA, EXEC_B, channelB), routingCoordinator, 5);
+        assertThat(coordinator.decideBatchRecovery("unknown-batch").type())
+                .isEqualTo(RecoveryDecision.DecisionType.NEEDS_RECOVERY);
+    }
+
+    @Test
+    void unavailableLedgerMustNotFallBackToNodeOrAbortDecision() throws Exception {
+        var failingLedger =
+                org.mockito.Mockito.mock(
+                        io.github.rawwise.engine.txn.ingest.CommitLedgerStore.class);
+        org.mockito.Mockito.when(failingLedger.load("unreadable-ledger"))
+                .thenThrow(new IllegalStateException("metastore unavailable"));
+        var coordinator =
+                new DefaultServerTxnCoordinator(
+                        Map.of(EXEC_A, channelA, EXEC_B, channelB),
+                        routingCoordinator,
+                        5,
+                        failingLedger,
+                        globalCommitMarkerStore);
+
+        assertThat(coordinator.decideBatchRecovery("unreadable-ledger").type())
+                .isEqualTo(RecoveryDecision.DecisionType.NEEDS_RECOVERY);
+    }
+
+    @Test
+    void lostShardCommitResponseMustNotAbortLedger() throws Exception {
+        grpcServerB.shutdownNow();
+        assertThat(grpcServerB.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        String name = "lost-commit-" + UUID.randomUUID();
+        grpcServerB =
+                InProcessServerBuilder.forName(name)
+                        .directExecutor()
+                        .addService(
+                                new TxnCoordinatorServiceGrpc.TxnCoordinatorServiceImplBase() {
+                                    @Override
+                                    public void beginBatch(
+                                            io.github.rawwise.txn.BeginBatchRequest request,
+                                            io.grpc.stub.StreamObserver<
+                                                            io.github.rawwise.txn
+                                                                    .BeginBatchResponse>
+                                                    observer) {
+                                        observer.onNext(
+                                                io.github.rawwise.txn.BeginBatchResponse
+                                                        .newBuilder()
+                                                        .setBatchId(request.getBatchId())
+                                                        .build());
+                                        observer.onCompleted();
+                                    }
+
+                                    @Override
+                                    public void commitBatch(
+                                            io.github.rawwise.txn.CommitBatchRequest request,
+                                            io.grpc.stub.StreamObserver<
+                                                            io.github.rawwise.txn
+                                                                    .CommitBatchResponse>
+                                                    observer) {
+                                        observer.onError(
+                                                io.grpc.Status.UNAVAILABLE
+                                                        .withDescription("commit response lost")
+                                                        .asRuntimeException());
+                                    }
+                                })
+                        .build()
+                        .start();
+        channelB.shutdownNow();
+        assertThat(channelB.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        channelB = InProcessChannelBuilder.forName(name).directExecutor().build();
+        var coordinator =
+                new DefaultServerTxnCoordinator(
+                        Map.of(EXEC_A, channelB),
+                        routingCoordinator,
+                        5,
+                        commitLedgerStore,
+                        globalCommitMarkerStore);
+        String batchId = "uncertain-shard-" + UUID.randomUUID();
+        coordinator.beginBatch(TABLE_ID, batchId, 1);
+
+        assertThat(coordinator.commitBatch(batchId))
+                .isInstanceOf(io.github.rawwise.engine.txn.state.TxnResult.CommitConflict.class);
+
+        assertThat(commitLedgerStore.load(batchId).orElseThrow().state())
+                .isEqualTo(BatchState.SHARDS_PREPARED);
+        assertThat(coordinator.decideBatchRecovery(batchId).type())
+                .isEqualTo(RecoveryDecision.DecisionType.NEEDS_RECOVERY);
+    }
+
     @AfterEach
     void tearDown() {
-        if (channelA != null) channelA.shutdown();
-        if (channelB != null) channelB.shutdown();
-        if (grpcServerA != null) grpcServerA.shutdown();
-        if (grpcServerB != null) grpcServerB.shutdown();
-        if (orchestratorA != null) orchestratorA.close();
-        if (orchestratorB != null) orchestratorB.close();
-        if (lmdbA != null) lmdbA.close();
-        if (lmdbB != null) lmdbB.close();
+        assertAll(
+                () -> {
+                    if (channelA != null) {
+                        assertThat(channelA.shutdownNow().awaitTermination(5, TimeUnit.SECONDS))
+                                .isTrue();
+                    }
+                },
+                () -> {
+                    if (channelB != null) {
+                        assertThat(channelB.shutdownNow().awaitTermination(5, TimeUnit.SECONDS))
+                                .isTrue();
+                    }
+                },
+                () -> {
+                    if (grpcServerA != null) {
+                        assertThat(grpcServerA.shutdownNow().awaitTermination(5, TimeUnit.SECONDS))
+                                .isTrue();
+                    }
+                },
+                () -> {
+                    if (grpcServerB != null) {
+                        assertThat(grpcServerB.shutdownNow().awaitTermination(5, TimeUnit.SECONDS))
+                                .isTrue();
+                    }
+                },
+                () -> {
+                    if (orchestratorA != null) orchestratorA.close();
+                },
+                () -> {
+                    if (orchestratorB != null) orchestratorB.close();
+                },
+                () -> {
+                    if (walA != null) walA.close();
+                },
+                () -> {
+                    if (walB != null) walB.close();
+                },
+                () -> {
+                    if (lmdbA != null) lmdbA.close();
+                },
+                () -> {
+                    if (lmdbB != null) lmdbB.close();
+                });
     }
 
     /** constructwithpersistpathcoordinator(inject CommitLedgerStore + GlobalCommitMarkerStore). */
@@ -231,13 +1371,13 @@ class DistributedTxnHaE2ETest {
         BatchRecoveryExecutor.RecoverySummary summary = recoveryExecutor.recoverAll();
 
         assertThat(summary.total()).isGreaterThanOrEqualTo(1);
-        assertThat(summary.recovered()).isGreaterThanOrEqualTo(1);
+        assertThat(summary.failed()).isGreaterThanOrEqualTo(1);
 
         Optional<CommitLedger> reloaded = commitLedgerStore.load(idempotencyKey);
         assertThat(reloaded).isPresent();
         assertThat(reloaded.get().state())
-                .as("OPEN ledger must be aborted during crash recovery (data not globally visible)")
-                .isEqualTo(BatchState.ABORTED);
+                .as("OPEN cannot prove absence of shard commits after a failed ledger update")
+                .isEqualTo(BatchState.OPEN);
     }
 
     @Test
@@ -255,13 +1395,13 @@ class DistributedTxnHaE2ETest {
                 new BatchRecoveryExecutor(coordinator, commitLedgerStore);
 
         BatchRecoveryExecutor.RecoverySummary summary = recoveryExecutor.recoverAll();
-        assertThat(summary.recovered()).isGreaterThanOrEqualTo(1);
+        assertThat(summary.failed()).isGreaterThanOrEqualTo(1);
 
         Optional<CommitLedger> reloaded = commitLedgerStore.load(idempotencyKey);
         assertThat(reloaded).isPresent();
         assertThat(reloaded.get().state())
-                .as("SHARDS_PREPARED ledger must be aborted (still abortable per BatchState rules)")
-                .isEqualTo(BatchState.ABORTED);
+                .as("local shard commits may already be irreversible; no inferred abort")
+                .isEqualTo(BatchState.SHARDS_PREPARED);
     }
 
     @Test
@@ -280,14 +1420,98 @@ class DistributedTxnHaE2ETest {
                 new BatchRecoveryExecutor(coordinator, commitLedgerStore);
 
         BatchRecoveryExecutor.RecoverySummary summary = recoveryExecutor.recoverAll();
-        assertThat(summary.recovered()).isGreaterThanOrEqualTo(1);
+        assertThat(summary.failed()).isGreaterThanOrEqualTo(1);
 
         Optional<CommitLedger> reloaded = commitLedgerStore.load(idempotencyKey);
         assertThat(reloaded).isPresent();
         assertThat(reloaded.get().state())
-                .as(
-                        "DATA_DURABLE ledger must be committed via continue-commit (data already durable)")
+                .as("DATA_DURABLE without a matching global marker cannot become COMMITTED")
+                .isEqualTo(BatchState.DATA_DURABLE);
+    }
+
+    @Test
+    void missingMarkerEvidenceCannotCompleteDurableBatchRecovery() throws Exception {
+        String key = "marker-cas-" + UUID.randomUUID();
+        var markerStore =
+                org.mockito.Mockito.mock(
+                        io.github.rawwise.engine.txn.ingest.GlobalCommitMarkerStore.class);
+        org.mockito.Mockito.when(markerStore.load(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(Optional.empty());
+        var ledger = CommitLedger.open(key, "marker-batch", TABLE_ID, 1, 0L, testLeaseInfo());
+        commitLedgerStore.save(ledger);
+        commitLedgerStore.updateState(key, BatchState.SHARDS_PREPARED);
+        commitLedgerStore.updateState(key, BatchState.DATA_DURABLE);
+        var coordinator =
+                new DefaultServerTxnCoordinator(
+                        Map.of(EXEC_A, channelA),
+                        routingCoordinator,
+                        5,
+                        commitLedgerStore,
+                        markerStore);
+        var recovery = new BatchRecoveryExecutor(coordinator, commitLedgerStore);
+        assertThat(recovery.recoverAll().failed()).isEqualTo(1);
+        assertThat(commitLedgerStore.load(key).orElseThrow().state())
+                .isEqualTo(BatchState.DATA_DURABLE);
+        org.mockito.Mockito.verify(markerStore).load("marker-batch");
+        org.mockito.Mockito.verify(markerStore, org.mockito.Mockito.never())
+                .create(org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    void recoveryAcceptsExistingMarkerForShortTableName() throws Exception {
+        String key = "short-table-" + UUID.randomUUID();
+        String batch = "short-batch-" + UUID.randomUUID();
+        CommitLedger ledger = CommitLedger.open(key, batch, "test_table", 1, 0L, testLeaseInfo());
+        commitLedgerStore.save(ledger);
+        commitLedgerStore.updateState(key, BatchState.SHARDS_PREPARED);
+        commitLedgerStore.updateState(key, BatchState.DATA_DURABLE);
+        globalCommitMarkerStore.create(
+                new io.github.rawwise.engine.txn.ingest.GlobalCommitMarker(
+                        "v1",
+                        "rawwise",
+                        "default",
+                        "test_table",
+                        batch,
+                        100,
+                        100,
+                        0,
+                        0,
+                        io.github.rawwise.engine.txn.ingest.MarkerState.COMMITTED,
+                        1,
+                        1,
+                        new io.github.rawwise.engine.txn.ingest.WriterInfo(
+                                "server", "driver", batch),
+                        java.util.List.of(
+                                new io.github.rawwise.engine.txn.ingest.ShardRef(
+                                        0,
+                                        0,
+                                        "attempt",
+                                        "txn",
+                                        java.util.List.of(),
+                                        0,
+                                        0,
+                                        0,
+                                        "",
+                                        io.github.rawwise.engine.txn.ingest.ShardStatus
+                                                .DATA_DURABLE)),
+                        "",
+                        key,
+                        0));
+        var startup = DefaultServerTxnCoordinator.class.getMethod("recoverOnStartup");
+        startup.invoke(newPersistentCoordinator());
+        assertThat(commitLedgerStore.load(key).orElseThrow().state())
                 .isEqualTo(BatchState.COMMITTED);
+    }
+
+    @Test
+    void startupMustRejectUnresolvedLedgerBeforeServing() throws Exception {
+        String key = "startup-unresolved-" + UUID.randomUUID();
+        commitLedgerStore.save(CommitLedger.open(key, key, TABLE_ID, 1, 0L, testLeaseInfo()));
+        var startup = DefaultServerTxnCoordinator.class.getMethod("recoverOnStartup");
+        assertThatThrownBy(() -> startup.invoke(newPersistentCoordinator()))
+                .isInstanceOf(java.lang.reflect.InvocationTargetException.class)
+                .hasCauseInstanceOf(IllegalStateException.class);
+        assertThat(commitLedgerStore.load(key).orElseThrow().state()).isEqualTo(BatchState.OPEN);
     }
 
     @Test
@@ -327,6 +1551,18 @@ class DistributedTxnHaE2ETest {
         assertThat(summary.recovered()).isEqualTo(0);
         assertThat(summary.failed()).isEqualTo(0);
         assertThat(summary.skipped()).isEqualTo(0);
+    }
+
+    @Test
+    void ledgerScanFailureMustNotReportEmptySuccessfulRecovery() throws Exception {
+        var failing =
+                org.mockito.Mockito.mock(
+                        io.github.rawwise.engine.txn.ingest.CommitLedgerStore.class);
+        org.mockito.Mockito.when(failing.listIncomplete())
+                .thenThrow(new java.io.IOException("ledger unavailable"));
+        var summary = new BatchRecoveryExecutor(newPersistentCoordinator(), failing).recoverAll();
+        assertThat(summary.failed()).isEqualTo(1);
+        assertThat(summary.recovered()).isZero();
     }
 
     // ============================================================================================

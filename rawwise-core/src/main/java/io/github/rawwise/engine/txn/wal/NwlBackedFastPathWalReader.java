@@ -28,13 +28,12 @@ public class NwlBackedFastPathWalReader implements FastPathWalReader {
     public List<FastPathReplayEntry> scanReplayEntries() {
         List<FastPathReplayEntry> entries = new ArrayList<>();
 
-        NwlWALReader reader = new NwlWALReader(walPath, hadoopConfig);
+        NwlWALReader reader = new NwlWALReader(walPath, hadoopConfig, true);
         List<WALRecord> allRecords;
         try {
             allRecords = reader.readAll();
         } catch (Exception e) {
-            log.warn("Failed to read FastPath WAL from {}: {}", walPath, e.getMessage());
-            return entries;
+            throw new IllegalStateException("Failed to read FastPath WAL from " + walPath, e);
         } finally {
             try {
                 reader.close();
@@ -43,6 +42,7 @@ public class NwlBackedFastPathWalReader implements FastPathWalReader {
         }
 
         for (WALRecord walRecord : allRecords) {
+            if (WALRecord.BATCH_SHARD_STAGE.equals(walRecord.marker())) continue;
             try {
                 byte[] data = walRecord.value();
                 if (data == null || data.length == 0) continue;
@@ -57,7 +57,7 @@ public class NwlBackedFastPathWalReader implements FastPathWalReader {
                                 txnRecord.value(),
                                 txnRecord.writeType()));
             } catch (Exception e) {
-                log.debug("Skipping non-FastPath or undecodable WAL record: {}", e.getMessage());
+                throw new IllegalStateException("Undecodable FastPath WAL record in " + walPath, e);
             }
         }
 

@@ -131,6 +131,9 @@ public class DynamicMmapStore implements InstancePool.FlushTrigger, StorageWrite
             }
             if (components.recoveryManager() != null) {
                 components.recoveryManager().setMetastore(metastore);
+                if (metastore != null) {
+                    tableStores.values().forEach(components.recoveryManager()::recoverBatchShards);
+                }
             }
         }
         if (metastore != null && instanceGarbageCollector == null) {

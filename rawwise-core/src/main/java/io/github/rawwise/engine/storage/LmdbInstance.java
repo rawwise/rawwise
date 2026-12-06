@@ -336,7 +336,35 @@ public class LmdbInstance implements RecordHeaderProbe {
         }
     }
 
+    private static final byte[] BATCH_SHARD_RECEIPT = {0x42, 0x53, 0x52};
+
+    public byte[] batchShardReceipt() {
+        rwLock.readLock().lock();
+        try (Txn<ByteBuffer> txn = env.txnRead()) {
+            ByteBuffer value =
+                    metaDbi.get(
+                            txn,
+                            getKeyBuffer(BATCH_SHARD_RECEIPT.length)
+                                    .put(BATCH_SHARD_RECEIPT)
+                                    .flip());
+            if (value == null) return null;
+            byte[] receipt = new byte[value.remaining()];
+            value.get(receipt);
+            return receipt;
+        } finally {
+            rwLock.readLock().unlock();
+        }
+    }
+
+    public void syncBatchShard() {
+        env.sync(true);
+    }
+
     public BatchPutResult batchPut(List<byte[]> keys, List<byte[]> values) {
+        return batchPut(keys, values, null);
+    }
+
+    public BatchPutResult batchPut(List<byte[]> keys, List<byte[]> values, byte[] shardReceipt) {
         if (isReadOnly() || isMarkedForDeletion()) {
             return new BatchPutResult(0, PutStatus.READ_ONLY);
         }
@@ -372,6 +400,14 @@ public class LmdbInstance implements RecordHeaderProbe {
                         dbi.put(txn, keyBuf, valBuf);
                         writtenHolder[0]++;
                     }
+                    if (shardReceipt != null) {
+                        metaDbi.put(
+                                txn,
+                                getKeyBuffer(BATCH_SHARD_RECEIPT.length)
+                                        .put(BATCH_SHARD_RECEIPT)
+                                        .flip(),
+                                getValueBuffer(shardReceipt.length).put(shardReceipt).flip());
+                    }
                     txn.commit();
                     for (int i = 0; i < keys.size(); i++) {
                         updateWriteStatistics(keys.get(i).length, values.get(i).length);
@@ -379,14 +415,14 @@ public class LmdbInstance implements RecordHeaderProbe {
                     return new BatchPutResult(writtenHolder[0], PutStatus.SUCCESS);
                 }
             } catch (Env.MapFullException e) {
-                needsMarkReadOnly = true;
+                needsMarkReadOnly = shardReceipt == null;
                 return new BatchPutResult(0, PutStatus.MAP_FULL);
             } finally {
                 writeTxnLock.unlock();
             }
         } finally {
             rwLock.readLock().unlock();
-            if (needsMarkReadOnly) {
+            if (needsMarkReadOnly && shardReceipt == null) {
                 markAsReadOnly();
             }
         }
@@ -862,6 +898,14 @@ public class LmdbInstance implements RecordHeaderProbe {
     }
 
     public void destroy() {
+        destroy(false);
+    }
+
+    void destroyStagedShard() {
+        destroy(true);
+    }
+
+    private void destroy(boolean stagedShard) {
         stateLock.lock();
         try {
             rwLock.writeLock().lock();
@@ -886,14 +930,30 @@ public class LmdbInstance implements RecordHeaderProbe {
                     try {
                         // 4. safely delete files
                         try (Stream<Path> stream = Files.walk(instancePath)) {
-                            stream.sorted(Comparator.reverseOrder())
-                                    .forEach(
-                                            path -> {
-                                                try {
-                                                    Files.deleteIfExists(path);
-                                                } catch (IOException ignored) {
-                                                }
-                                            });
+                            var paths = stream.sorted(Comparator.reverseOrder()).toList();
+                            if (stagedShard) {
+                                // Keep the receipt until other files have been removed
+                                // successfully.
+                                Path data = instancePath.resolve("data.mdb");
+                                for (Path path : paths) {
+                                    if (!path.equals(data)
+                                            && !path.equals(lockPath)
+                                            && !path.equals(instancePath)) {
+                                        Files.deleteIfExists(path);
+                                    }
+                                }
+                                Files.deleteIfExists(leasePath);
+                                Files.deleteIfExists(data);
+                                Files.deleteIfExists(lockPath);
+                                Files.deleteIfExists(instancePath);
+                            } else {
+                                for (Path path : paths) {
+                                    try {
+                                        Files.deleteIfExists(path);
+                                    } catch (IOException ignored) {
+                                    }
+                                }
+                            }
                         }
                     } finally {
                         fileLock.release();

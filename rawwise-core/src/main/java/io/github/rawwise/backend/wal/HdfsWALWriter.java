@@ -173,15 +173,7 @@ public class HdfsWALWriter extends AbstractWALWriter {
         if (currentStream == null) {
             return;
         }
-        try {
-            currentStream.hsync();
-            return;
-        } catch (IOException hsyncError) {
-            log.warn(
-                    "hsync failed, attempting hflush as fallback - durability degraded",
-                    hsyncError);
-        }
-        currentStream.hflush();
+        currentStream.hsync();
     }
 
     @Override

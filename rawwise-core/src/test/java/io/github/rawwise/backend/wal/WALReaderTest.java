@@ -359,6 +359,138 @@ class WALReaderTest {
     }
 
     @Nested
+    @DisplayName("Strict recovery reading")
+    class StrictReadingTest {
+
+        private Path writeRecords() throws IOException {
+            LocalWALWriter writer = new LocalWALWriter("testStore", walDir, 1024 * 1024, 0L);
+            writer.write(createDataRecord(1, "data1".getBytes(), "table1"));
+            writer.write(createDataRecord(2, "data2".getBytes(), "table1"));
+            writer.close();
+            try (var files = Files.list(Path.of(walDir))) {
+                return files.filter(path -> path.toString().endsWith(".nwl"))
+                        .findFirst()
+                        .orElseThrow();
+            }
+        }
+
+        @Test
+        void strictReadingAcceptsCleanRecordBoundaryEof() throws IOException {
+            writeRecords();
+            try (NwlWALReader reader = new NwlWALReader(walDir, hadoopConfig, true)) {
+                assertThat(reader.readAll())
+                        .extracting(WALRecord::sequence)
+                        .containsExactly(1L, 2L);
+            }
+        }
+
+        @Test
+        void strictReadingRejectsRecordCrcMismatchAfterValidRecord() throws IOException {
+            Path file = writeRecords();
+            byte[] bytes = Files.readAllBytes(file);
+            bytes[bytes.length - 1] ^= 1;
+            Files.write(file, bytes);
+            try (NwlWALReader reader = new NwlWALReader(walDir, hadoopConfig, true)) {
+                assertThatThrownBy(reader::readAll)
+                        .isInstanceOf(IOException.class)
+                        .hasMessageContaining("CRC32 mismatch");
+            }
+            try (NwlWALReader reader = new NwlWALReader(walDir, hadoopConfig)) {
+                assertThat(reader.readAll()).extracting(WALRecord::sequence).containsExactly(1L);
+            }
+        }
+
+        @Test
+        void strictReadingRejectsEveryTruncatedHeaderAndRecord() throws IOException {
+            Path file = writeRecords();
+            byte[] bytes = Files.readAllBytes(file);
+            int headerEnd = 16 + ByteBuffer.wrap(bytes).getInt(8);
+            int firstRecordEnd = headerEnd + 8 + ByteBuffer.wrap(bytes).getInt(headerEnd);
+            for (int length = 0; length < bytes.length; length++) {
+                if (length == headerEnd || length == firstRecordEnd) {
+                    continue;
+                }
+                Files.write(file, java.util.Arrays.copyOf(bytes, length));
+                try (NwlWALReader reader = new NwlWALReader(walDir, hadoopConfig, true)) {
+                    assertThatThrownBy(reader::readAll)
+                            .as("truncated file length %d", length)
+                            .isInstanceOf(IOException.class);
+                }
+            }
+        }
+
+        @Test
+        void strictReadingRejectsBadMagicAndHeaderCrc() throws IOException {
+            Path file = writeRecords();
+            byte[] bytes = Files.readAllBytes(file);
+            bytes[0] ^= 1;
+            Files.write(file, bytes);
+            try (NwlWALReader reader = new NwlWALReader(walDir, hadoopConfig, true)) {
+                assertThatThrownBy(reader::readAll).isInstanceOf(IOException.class);
+            }
+            bytes[0] ^= 1;
+            bytes[12] ^= 1;
+            Files.write(file, bytes);
+            try (NwlWALReader reader = new NwlWALReader(walDir, hadoopConfig, true)) {
+                assertThatThrownBy(reader::readAll)
+                        .isInstanceOf(IOException.class)
+                        .hasMessageContaining("CRC32 mismatch");
+            }
+        }
+
+        @Test
+        void strictReadingRejectsInvalidRecordSize() throws IOException {
+            Path file = writeRecords();
+            byte[] bytes = Files.readAllBytes(file);
+            int headerEnd = 16 + ByteBuffer.wrap(bytes).getInt(8);
+            for (int size : new int[] {0, -1, Integer.MAX_VALUE}) {
+                ByteBuffer.wrap(bytes).putInt(headerEnd, size);
+                Files.write(file, bytes);
+                try (NwlWALReader reader = new NwlWALReader(walDir, hadoopConfig, true)) {
+                    assertThatThrownBy(reader::readAll)
+                            .isInstanceOf(IOException.class)
+                            .hasMessageContaining("Invalid NWL payload size");
+                }
+            }
+        }
+
+        @Test
+        void strictReadingRejectsMalformedEnvelopeWithValidCrc() throws IOException {
+            Path file = writeRecords();
+            byte[] bytes = Files.readAllBytes(file);
+            int headerEnd = 16 + ByteBuffer.wrap(bytes).getInt(8);
+            byte[] malformed =
+                    ByteBuffer.allocate(headerEnd + 9)
+                            .put(bytes, 0, headerEnd)
+                            .putInt(1)
+                            .put((byte) 1)
+                            .putInt(0)
+                            .array();
+            CRC32 crc = new CRC32();
+            crc.update(new byte[] {1});
+            ByteBuffer.wrap(malformed).putInt(malformed.length - 4, (int) crc.getValue());
+            Files.write(file, malformed);
+            try (NwlWALReader reader = new NwlWALReader(walDir, hadoopConfig, true)) {
+                assertThatThrownBy(reader::readAll)
+                        .isInstanceOf(IOException.class)
+                        .hasMessageContaining("deserialize");
+            }
+        }
+
+        @Test
+        void strictReadingRejectsUnreadableParquet() throws IOException {
+            Files.createDirectories(Path.of(walDir));
+            Files.write(Path.of(walDir, "wal_1000_0.parquet"), new byte[] {1, 2, 3});
+            try (NwlWALReader reader = new NwlWALReader(walDir, hadoopConfig, true)) {
+                assertThatThrownBy(reader::readAll).isInstanceOf(IOException.class);
+            }
+            try (NwlWALReader reader = new NwlWALReader(walDir, hadoopConfig)) {
+                assertThat(reader.readAll()).isEmpty();
+            }
+        }
+    }
+
+    @Nested
     @DisplayName("format test")
     class MixedFormatTest {
 
